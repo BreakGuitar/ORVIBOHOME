@@ -11,8 +11,8 @@
 
 代码入口处保留了同一段署名备注，包括：
 
-- `custom_components/orvibo_home/__init__.py`
-- `custom_components/orvibo_home/config_flow.py`
-- `custom_components/orvibo_home/www/orvibo-door-lock-card.js`
+- `__init__.py`
+- `config_flow.py`
+- `www/orvibo-door-lock-card.js`
 
 除上述署名备注与许可证中的原始版权声明外，代码、文档与配置中的作者名统一为 `Breakguitar`，项目链接统一为 `https://github.com/breakguitar/orvibohome`。

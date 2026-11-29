@@ -21,15 +21,11 @@ Home Assistant 自定义集成，用于接入欧瑞博（ORVIBO / 智家365 / Ho
 
 ## 安装
 
-### HACS（自定义仓库）
+本仓库采用源码平铺结构：集成源码直接位于仓库根目录，**不是 HACS 标准目录布局**，请手动安装。
 
-1. HACS → 集成 → 右上角菜单 → 自定义仓库。
-2. 类型选 **Integration**，地址填写 `https://github.com/breakguitar/orvibohome`。
-3. 搜索 `ORVIBO HOME` 并安装，重启 Home Assistant。
-
-### 手动安装
-
-将仓库中的 `custom_components/orvibo_home/` 整个目录复制到 HA 配置目录下的 `custom_components/orvibo_home/`，然后重启 Home Assistant。
+1. 在 Home Assistant 配置目录下创建 `custom_components/orvibo_home/`。
+2. 将仓库根目录中的集成文件（`manifest.json`、全部 `*.py`、`*.json`、`*.yaml`，以及 `brand/`、`lan/`、`parsers/`、`translations/`、`www/` 子目录）复制到该目录；不要复制 `tests/` 与仓库文档。
+3. 重启 Home Assistant。
 
 ## 证书配置（新安装必读）
 
@@ -87,7 +83,7 @@ python tests/verify.py
 
 ## 常见问题
 
-- **找不到集成**：确认目录结构为 `custom_components/orvibo_home/manifest.json`，重启 HA 并清除浏览器缓存。
+- **找不到集成**：确认 HA 配置目录的 `custom_components/orvibo_home/` 下有 `manifest.json`（仓库源码已平铺在根目录，需自行复制到该路径），重启 HA 并清除浏览器缓存。
 - **日志提示找不到证书**：按「证书配置」章节放置三个 PEM 文件后重启 HA。
 - **设备显示离线**：云端 `deviceStatus` 记录可能长时间不刷新；集成按设备类型使用不同的可信窗口，并可由 LAN 推送纠正。
 - **灯开关状态与亮度不一致**：灯的开/关以协议开关位为准，亮度在关灯后仍可能保留；这是设备真实行为，不是错误。
@@ -97,13 +93,13 @@ python tests/verify.py
 
 ```text
 .
-├── custom_components/orvibo_home/   # Home Assistant 集成本体
-├── tests/verify.py                  # 本地验证脚本
-├── CHANGELOG.md                     # 版本变更记录
-├── NOTICE.md                        # 上游来源与署名
-├── SECURITY.md                      # 安全与证书说明
-├── hacs.json                        # HACS 仓库元数据
-└── LICENSE                          # MIT 许可证
+├── __init__.py / manifest.json / *.py   # Home Assistant 集成本体（源码平铺）
+├── brand/ / lan/ / parsers/ / translations/ / www/   # 集成资源与子模块
+├── tests/verify.py                     # 本地验证脚本
+├── CHANGELOG.md                        # 版本变更记录
+├── NOTICE.md                           # 上游来源与署名
+├── SECURITY.md                         # 安全与证书说明
+└── LICENSE                             # MIT 许可证
 ```
 
 ## 致谢与声明

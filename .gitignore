@@ -7,7 +7,7 @@ __pycache__/
 .ruff_cache/
 
 # Home Assistant / integration runtime
-custom_components/orvibo_home/certs/
+certs/
 orvibo_home_certs/
 *.pem
 config/

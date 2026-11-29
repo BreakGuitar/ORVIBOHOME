@@ -5,7 +5,7 @@ import types
 from pathlib import Path
 
 _BASE = Path(__file__).resolve().parent
-# 同时支持：源码目录、打包目录、GitHub 仓库根目录、仓库 tests/ 子目录。
+# 同时支持：源码目录、打包目录、源码平铺的 GitHub 仓库根目录、仓库 tests/ 子目录。
 _PKG_CANDIDATES = (
     _BASE,
     _BASE / "custom_components" / "orvibo_home",
@@ -1493,8 +1493,12 @@ _runtime_paths = [
     path
     for path in _PKG_DIR.rglob("*")
     if path.suffix in (".py", ".json", ".yaml", ".js")
-    and path.name != "_verify.py"
+    and path.name not in ("_verify.py", "verify.py")
     and "__pycache__" not in path.parts
+    and "tests" not in path.parts
+    and not (path.name == "known_device_catalog.json"
+             and path.read_text(encoding="utf-8").startswith(
+                 '{"schema_version":1,"source":"ORVIBO device_catalog.json"'))
 ]
 _runtime_texts = [path.read_text(encoding="utf-8") for path in _runtime_paths]
 _runtime_code_texts = [
