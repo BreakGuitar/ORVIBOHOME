@@ -1,0 +1,347 @@
+"""用户可见的设备"大类"、型号标注与区域归类（纯数据，不依赖 Home Assistant）。
+
+目的：让 HA 设备页能一眼区分两类易混淆的设备——
+
+* MixPad 家族：中控主机（M2 / Mini / X）、内置音乐、供电底壳及其 4 路回路；
+* MixSwitch 家族：超级开关主控（135/136/137/143）与 Bach 面板（518）及其回路。
+
+这两类设备在云端都被拆成多条 device 记录（主控 + 多路回路），归并逻辑在
+``device_identity.resolve_hub``；本模块只负责"归并之后如何呈现"：
+
+* ``device_family`` 给出大类键（mixpad / mixswitch / other）；
+* ``display_model`` 给出可读型号，取代 MixSwitch 面板那串无意义的哈希 model；
+* ``family_area_name`` 给出按类别归类时使用的区域名。
+
+所有判定都基于 category（由 device_types 单一事实来源派生），不硬编码房间名、
+deviceId 或具体型号字符串，换一套房子仍然成立。
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Mapping
+
+from .device_types import DeviceCategory, classify_device
+
+# 大类键
+FAMILY_MIXPAD = "mixpad"
+FAMILY_MIXSWITCH = "mixswitch"
+FAMILY_BATH_HEATER = "bath_heater"
+FAMILY_CURTAIN = "curtain"
+FAMILY_SCENE_SWITCH = "scene_switch"
+FAMILY_OTHER = "other"
+
+# MixPad 家族：主机 + 音乐 + 两代底壳（底壳回路走 category=灯，但归并后属于主机容器）。
+_MIXPAD_CATEGORIES = frozenset({
+    DeviceCategory.MIXPAD_GATEWAY,
+    DeviceCategory.MUSIC_HOST,
+    DeviceCategory.MIXPAD_POWER_BASE,
+    DeviceCategory.MIXPAD_4WAY_BASE,
+})
+
+# MixSwitch 家族：超级开关 + Bach 面板。
+_MIXSWITCH_CATEGORIES = frozenset({
+    DeviceCategory.MIX_SWITCH,
+    DeviceCategory.BACH_SWITCH,
+})
+
+# 浴霸家族：主机（520/456）+ 自带照明（501/428，parentId 指向主机）。
+_BATH_HEATER_CATEGORIES = frozenset({
+    DeviceCategory.BATH_HEATER,
+    DeviceCategory.BATH_HEATER_LIGHT,
+})
+
+# 窗帘大类：Zigbee 开合帘（34）/ 卷帘（35）/ 梦幻帘（506/408）/ 旧映射窗帘（39）。
+# 统一归为一个独立大类，便于配置分组、按类别归区域与展示。
+_CURTAIN_CATEGORIES = frozenset({
+    DeviceCategory.ZIGBEE_CURTAIN,
+    DeviceCategory.ZIGBEE_ROLLING_SHUTTER,
+    DeviceCategory.DREAM_CURTAIN,
+    DeviceCategory.LEGACY_CURTAIN,
+})
+
+# 大类中文标签（配置分组 / 区域归类共用）。
+FAMILY_LABELS: dict[str, str] = {
+    FAMILY_MIXPAD: "MixPad 中控面板",
+    FAMILY_MIXSWITCH: "MixSwitch 超级开关",
+    FAMILY_BATH_HEATER: "智能浴霸",
+    FAMILY_CURTAIN: "智能窗帘",
+    FAMILY_SCENE_SWITCH: "无线场景开关",
+    FAMILY_OTHER: "其他设备",
+}
+
+# 按类别归类时的区域名。
+FAMILY_AREA_NAMES: dict[str, str] = {
+    FAMILY_MIXPAD: "MixPad 中控面板",
+    FAMILY_MIXSWITCH: "MixSwitch 面板",
+    FAMILY_BATH_HEATER: "智能浴霸",
+    FAMILY_CURTAIN: "智能窗帘",
+    FAMILY_SCENE_SWITCH: "无线场景开关",
+}
+
+
+def device_family(device: Any) -> str:
+    """判定设备所属大类：mixpad / mixswitch / other。"""
+    if not isinstance(device, Mapping):
+        return FAMILY_OTHER
+    category = classify_device(dict(device))
+    if category in _MIXPAD_CATEGORIES:
+        return FAMILY_MIXPAD
+    if category in _MIXSWITCH_CATEGORIES:
+        return FAMILY_MIXSWITCH
+    if category in _BATH_HEATER_CATEGORIES:
+        return FAMILY_BATH_HEATER
+    if category in _CURTAIN_CATEGORIES:
+        return FAMILY_CURTAIN
+    if category == DeviceCategory.WIRELESS_SCENE_SWITCH:
+        return FAMILY_SCENE_SWITCH
+    return FAMILY_OTHER
+
+
+def display_model(device: Any) -> str | None:
+    """给出可读型号标注；返回 None 表示沿用设备原始 model。
+
+    仅对两类易混淆设备改写：MixPad 主机带上门户名（M2/Mini/X），MixSwitch
+    面板改成"MixSwitch 超级开关"——云端 model 是一串哈希，对用户毫无意义。
+    """
+    if not isinstance(device, Mapping):
+        return None
+    category = classify_device(dict(device))
+    if category == DeviceCategory.MIXPAD_GATEWAY:
+        name = str(device.get("device_name") or "").strip()
+        return f"MixPad 中控主机 · {name}" if name else "MixPad 中控主机"
+    if category == DeviceCategory.MUSIC_HOST:
+        return "MixPad 内置音乐"
+    if category in (DeviceCategory.MIXPAD_POWER_BASE, DeviceCategory.MIXPAD_4WAY_BASE):
+        return "MixPad 供电底壳"
+    if category == DeviceCategory.MIX_SWITCH:
+        return "MixSwitch 超级开关"
+    if category == DeviceCategory.BACH_SWITCH:
+        return "Bach 开关面板"
+    if category == DeviceCategory.BATH_HEATER:
+        return "智能浴霸"
+    if category == DeviceCategory.BATH_HEATER_LIGHT:
+        return "浴霸自带照明"
+    if category in _CURTAIN_CATEGORIES:
+        if category == DeviceCategory.DREAM_CURTAIN:
+            return "梦幻帘电机"
+        if category == DeviceCategory.ZIGBEE_ROLLING_SHUTTER:
+            return "卷帘电机"
+        return "智能窗帘电机"
+    if category == DeviceCategory.WIRELESS_SCENE_SWITCH:
+        return "无线场景开关（电池版）"
+    return None
+
+
+# 云端 model 字段对大量设备是 32 位十六进制 pid 或纯数字串，
+# 对用户毫无意义；此类值统一视为不透明型号。
+_OPAQUE_MODEL = re.compile(r"^(?:[0-9a-f]{32}|\d+)$", re.IGNORECASE)
+
+# 类别 → 可读型号名。当原始 model 是不可读的 pid/数字串、且没有硬件
+# 产品名时按类别兜底。全部由 category 派生，不按房间或具体 deviceId 定制。
+_CATEGORY_MODEL_NAMES: dict[DeviceCategory, str] = {
+    DeviceCategory.SIMPLE_ZIGBEE_LIGHT: "Zigbee 智能灯",
+    DeviceCategory.MONO_LIGHT: "智能单色灯",
+    DeviceCategory.CCT_LIGHT_STRIP: "色温灯带",
+    DeviceCategory.CCT_LIGHT: "0-10V 色温灯",
+    DeviceCategory.DIMMABLE_LIGHT: "可调光灯",
+    DeviceCategory.ZIGBEE_DIMMABLE_LIGHT: "0-10V 调光灯",
+    DeviceCategory.DIM_COLOR_LIGHT: "调光调色灯",
+    DeviceCategory.FAST_MOVE_DIM_COLOR_LIGHT: "调光调色灯",
+    DeviceCategory.LEGACY_LIGHT: "智能灯",
+    DeviceCategory.LIGHT_VIRTUAL_GROUP: "灯光分组",
+    DeviceCategory.ZIGBEE_CURTAIN: "智能窗帘电机",
+    DeviceCategory.ZIGBEE_ROLLING_SHUTTER: "卷帘电机",
+    DeviceCategory.DREAM_CURTAIN: "梦幻帘电机",
+    DeviceCategory.LEGACY_CURTAIN: "智能窗帘电机",
+    DeviceCategory.MIX_SWITCH: "MixSwitch 超级开关",
+    DeviceCategory.BACH_SWITCH: "Bach 开关面板",
+    DeviceCategory.BATH_HEATER: "智能浴霸",
+    DeviceCategory.BATH_HEATER_LIGHT: "浴霸自带照明",
+    DeviceCategory.DOOR_LOCK: "智能门锁",
+    DeviceCategory.WIFI_CAMERA: "智能摄像头",
+    DeviceCategory.CLOTHES_HORSE: "智能晾衣机",
+    DeviceCategory.MOTION_SENSOR: "人体感应器",
+    DeviceCategory.SMOKE_SENSOR: "烟雾传感器",
+    DeviceCategory.EMERGENCY_BUTTON: "紧急按钮",
+    DeviceCategory.WATER_LEAK_SENSOR: "水浸传感器",
+    DeviceCategory.GAS_SENSOR: "燃气传感器",
+    DeviceCategory.DOOR_WINDOW_SENSOR: "门窗传感器",
+    DeviceCategory.TEMP_HUMIDITY_SENSOR: "温湿度传感器",
+    DeviceCategory.SMART_REMOTE: "智能遥控器",
+    DeviceCategory.WIRELESS_SCENE_SWITCH: "无线场景开关",
+    DeviceCategory.VENTILATION_SYSTEM: "新风系统",
+    DeviceCategory.FLOOR_HEATING: "智能地暖",
+    DeviceCategory.LEGACY_FLOOR_HEATING: "智能地暖",
+    DeviceCategory.FAN_COIL_AC: "风机盘管空调",
+    DeviceCategory.MIXPAD_GATEWAY: "MixPad 中控主机",
+    DeviceCategory.MUSIC_HOST: "MixPad 内置音乐",
+    DeviceCategory.MIXPAD_POWER_BASE: "MixPad 供电底壳",
+    DeviceCategory.MIXPAD_4WAY_BASE: "MixPad 四路底壳",
+    DeviceCategory.OTHER: "Orvibo 智能设备",
+}
+
+# appliances.type → 可读产品名（灯类常见）。
+_APPLIANCE_MODEL_NAMES: dict[str, str] = {
+    "LEDstrips": "LED 灯带",
+    "Spotlight": "射灯",
+    "CeilingLight": "吸顶灯",
+    "Downlight": "筒灯",
+}
+
+
+def _as_mapping(value: Any) -> Mapping:
+    return value if isinstance(value, Mapping) else {}
+
+
+def build_product_name_index(devices: Any) -> dict[str, str]:
+    """按 pid(model) 聚合云端 PDI 产品名，供同型号不同协议通道的灯共用显示名。
+
+    真机证据：同一物理型号（相同 pid）在云端 readtable 里会登记成两条
+    独立记录——type=38 走裸 value1/2/3、properties 为空；type=503 带完整
+    PhysicalDevInfo，其 pruductName="色温灯"。原逻辑按 deviceType 分类后显示
+    成"调光调色灯"和"色温灯带"两种名字，用户误以为是两个型号。
+
+    这里用带 PDI 的那条记录的产品名作为该 pid 的统一显示名，供缺属性的
+    通道复用。只影响展示，不改 classify_device / category / 控制协议。
+    仅收录 opaque model（32 位 pid / 纯数字），无 PDI 证据则不臆造。
+    """
+    index: dict[str, str] = {}
+    if not isinstance(devices, (list, tuple)):
+        return index
+    for device in devices:
+        if not isinstance(device, Mapping):
+            continue
+        pid = str(device.get("model") or "").strip()
+        if not pid or not _OPAQUE_MODEL.fullmatch(pid):
+            continue
+        props = _as_mapping(device.get("properties") or device.get("properties_merged"))
+        pdi = _as_mapping(props.get("PhysicalDevInfo"))
+        name = str(pdi.get("pruductName") or pdi.get("productName") or "").strip()
+        if name and name.lower() not in ("none", "null") and pid not in index:
+            index[pid] = name
+    return index
+
+
+def resolve_model_display(
+    device: Any, product_name_index: Mapping[str, str] | None = None
+) -> str:
+    """给出对用户可读、稳定的设备型号名。
+
+    优先级（全部基于属性结构/类别，不按房间或 deviceId 定制）：
+    1. display_model 的特殊大类标注（MixPad/浴霸/窗帘/场景开关…）；
+    2. PhysicalDevInfo.pruductName（云端拼写）或 productName（真实产品名）；
+    3. appliances.type（灯类产品的英文枚举，转成中文）；
+    4. 原始 model——仅当它不是 32 位 pid 哈希/纯数字串时才采用；
+    5. 同 pid 的 PDI 产品名（product_name_index，解决双通道同型号异名）；
+    6. 按 category 的可读型号名兜底。
+
+    ``product_name_index`` 由 build_product_name_index(devices) 生成；缺省时
+    行为与旧版一致，不影响单设备调用方。
+    """
+    special = display_model(device)
+    if special:
+        return special
+    if not isinstance(device, Mapping):
+        return "Orvibo 智能设备"
+
+    props = _as_mapping(device.get("properties") or device.get("properties_merged"))
+    pdi = _as_mapping(props.get("PhysicalDevInfo"))
+    product_name = str(pdi.get("pruductName") or pdi.get("productName") or "").strip()
+    if product_name and product_name.lower() not in ("none", "null"):
+        return product_name
+
+    appliance = _as_mapping(props.get("appliances"))
+    appliance_type = str(appliance.get("type") or "").strip()
+    if appliance_type:
+        return _APPLIANCE_MODEL_NAMES.get(appliance_type, appliance_type)
+
+    raw_model = str(device.get("model") or "").strip()
+    if raw_model and not _OPAQUE_MODEL.fullmatch(raw_model):
+        return raw_model
+
+    # 同 pid 不同协议通道：用有 PDI 记录的产品名统一显示（仅展示层）。
+    # 两条路径：显式索引（resolve_hubs 注入）或设备字典上已回填的字段
+    # （device_inventory 回填，供诊断/导出等单设备调用方共享同一显示名）。
+    if product_name_index and raw_model:
+        unified = product_name_index.get(raw_model)
+        if unified:
+            return unified
+    backfilled = str(device.get("product_name_display") or "").strip()
+    if backfilled and backfilled.lower() not in ("none", "null"):
+        return backfilled
+
+    category = classify_device(dict(device))
+    return _CATEGORY_MODEL_NAMES.get(category, "Orvibo 智能设备")
+
+
+def _mixpad_sys_version(device: Mapping[str, Any]) -> str | None:
+    """从 MixPad 的 deviceSetting ``mixpadVersion`` JSON 中取 sysVersion。
+
+    真机证据：type=114/128 的 MixPad 主控没有 PhysicalDevInfo.firmwareVersion，
+    顶层 version 也为空；系统版本藏在 deviceSetting 的 mixpadVersion 里，形如
+    ``{"sysVersion":"5.18.4.301","osVersion":"5.18.4.301",...}``。用户 App 里
+    看到的"系统版本"正是 sysVersion，用它取代占位 1.0。
+
+    mixpadVersion 可能在 state.settings（运行时）或 attributes.device_settings
+    （诊断导出）两种位置，均兼容。解析失败返回 None，不抛异常。
+    """
+    settings = _as_mapping(device.get("settings"))
+    if not settings:
+        settings = _as_mapping(
+            _as_mapping(device.get("attributes")).get("device_settings")
+        )
+    raw = settings.get("mixpadVersion")
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    # sysVersion 是 App 可见版本；osVersion 作等价回退（绝大多数固件两者相同）。
+    for key in ("sysVersion", "osVersion"):
+        text = str(payload.get(key) or "").strip()
+        if text and text.lower() not in ("none", "null", "0", "0.0.0"):
+            return text
+    return None
+
+
+def resolve_firmware_version(device: Any) -> str | None:
+    """给出可读的固件版本；无证据时返回 None（绝不用占位 1.0 冒充）。
+
+    优先级：PhysicalDevInfo.firmwareVersion → 云端 version 字段 →
+    MixPad deviceSetting.mixpadVersion 的 sysVersion。过滤无效值。
+    """
+    if not isinstance(device, Mapping):
+        return None
+    props = _as_mapping(device.get("properties") or device.get("properties_merged"))
+    pdi = _as_mapping(props.get("PhysicalDevInfo"))
+    for candidate in (pdi.get("firmwareVersion"), device.get("version")):
+        text = str(candidate or "").strip()
+        if text and text.lower() not in ("none", "null", "0", "0.0.0"):
+            return text
+    return _mixpad_sys_version(device)
+
+
+def family_area_name(family: str) -> str | None:
+    """按类别归类时使用的 HA 区域名；其他大类返回 None（仍按房间）。"""
+    return FAMILY_AREA_NAMES.get(family)
+
+
+__all__ = [
+    "FAMILY_MIXPAD",
+    "FAMILY_MIXSWITCH",
+    "FAMILY_BATH_HEATER",
+    "FAMILY_CURTAIN",
+    "FAMILY_SCENE_SWITCH",
+    "FAMILY_OTHER",
+    "FAMILY_LABELS",
+    "FAMILY_AREA_NAMES",
+    "device_family",
+    "display_model",
+    "resolve_model_display",
+    "resolve_firmware_version",
+    "family_area_name",
+]

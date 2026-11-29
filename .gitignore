@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Home Assistant / integration runtime
+custom_components/orvibo_home/certs/
+orvibo_home_certs/
+*.pem
+config/
+.storage/
+
+# Local exports and diagnostics
+orvibo_export/
+*.log
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# WorkBuddy project data
+.workbuddy/
