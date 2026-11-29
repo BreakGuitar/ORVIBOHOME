@@ -1,0 +1,333 @@
+import logging
+from typing import Optional
+
+from homeassistant.components.light import LightEntity, ColorMode
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from .const import DOMAIN, MANUFACTURER
+from .coordinator import OrviboMeshCoordinator
+from .device_display import resolve_firmware_version, resolve_model_display
+from .device_attributes import extract_attributes
+from .device_types import classify_device, DeviceCategory
+from .capabilities import capability_for
+from .selection import device_selected_for_entity, selected_device_ids
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def _to_int(value: object) -> Optional[int]:
+    """安全整数转换：dict/list/非数字返回 None，避免属性抛异常把实体打成 unavailable。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    config_entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    coordinator: OrviboMeshCoordinator = hass.data[DOMAIN][config_entry.entry_id]
+
+    selected_ids = selected_device_ids(config_entry.options, coordinator.devices)
+
+    entities = []
+    for device_id, device in coordinator.devices.items():
+        if not device_selected_for_entity(device, selected_ids):
+            continue
+        if "light" not in capability_for(device).platforms:
+            continue
+        if classify_device(device) == DeviceCategory.CLOTHES_HORSE:
+            entities.append(OrviboClothesHorseLight(coordinator, device))
+        else:
+            entities.append(OrviboLight(coordinator, device))
+
+    async_add_entities(entities)
+
+
+class OrviboLight(CoordinatorEntity, LightEntity):
+    _attr_has_entity_name = True
+
+    def __init__(self, coordinator: OrviboMeshCoordinator, device: dict):
+        super().__init__(coordinator)
+        self._device = device
+        self._device_id = device["device_id"]
+        self._attr_unique_id = f"orvibo_home_light_{self._device_id}"
+        self._attr_name = device.get("device_name", self._device_id)
+
+        ui_model = device.get("ui_model", "")
+        device_type_raw = device.get("device_type_raw")
+        class_id = device.get("class_id")
+        model = device.get("model", "")
+        properties = device.get("properties", {})
+        
+        # 转换为整数
+        try:
+            device_type_raw = int(device_type_raw) if device_type_raw is not None else None
+            class_id = int(class_id) if class_id is not None else None
+        except (TypeError, ValueError):
+            device_type_raw = None
+            class_id = None
+        
+        sub_device_type = device.get("sub_device_type")
+        status = device.get("status", {})
+        _LOGGER.info(f"灯光设备初始化: name={self._attr_name}, device_type_raw={device_type_raw} (type={type(device_type_raw)}), class_id={class_id} (type={type(class_id)}), sub_device_type={sub_device_type}, status={status}, device={device}")
+        
+        # 通过 sub_device_type=-2 和 status 中的 value2（亮度值）判断为调光灯
+        if device_type_raw is None and sub_device_type == -2 and isinstance(status, dict):
+            if "value2" in status:
+                device_type_raw = 0
+                _LOGGER.info(f"通过 sub_device_type=-2 和 value2 推断 device_type_raw=0")
+        
+        # 优先通过 classify_device 判断（最准确）
+        category = classify_device(device)
+        
+        # type=503 色温灯带亮度范围 0-100，type=502 可调光灯亮度范围 0-100，type=38 调光调色灯亮度范围 0-255，type=0 调光灯亮度范围 0-255
+        # FAST_MOVE_DIM_COLOR_LIGHT (subDeviceType=6) 亮度范围 0-255
+        self._brightness_is_percent = (device_type_raw in (502, 503))
+        if category == DeviceCategory.FAST_MOVE_DIM_COLOR_LIGHT:
+            self._brightness_is_percent = False
+
+        _LOGGER.info(f"灯光设备: {self._attr_name}, device_id={self._device_id}, ui_model={ui_model}, deviceType={device_type_raw} (type={type(device_type_raw)}), classId={class_id} (type={type(class_id)}), model={model}")
+
+        is_dimmable = False
+
+        if category in (DeviceCategory.DIM_COLOR_LIGHT, DeviceCategory.DIMMABLE_LIGHT, DeviceCategory.CCT_LIGHT, DeviceCategory.CCT_LIGHT_STRIP, DeviceCategory.ZIGBEE_DIMMABLE_LIGHT, DeviceCategory.FAST_MOVE_DIM_COLOR_LIGHT):
+            is_dimmable = True
+            _LOGGER.info(f"通过 classify_device 判断为调光灯: category={category}")
+        # 通过 ui.model 判断
+        elif ui_model in ("light_colortemp", "light_dimmable", "light_color") or "colortemp" in ui_model or "dimmable" in ui_model:
+            is_dimmable = True
+            _LOGGER.info(f"通过 ui_model 判断为调光灯: {ui_model}")
+        # deviceType=38 调光调色灯，deviceType=502 可调光灯（仅亮度），deviceType=503 色温灯带，deviceType=0 调光灯（仅亮度）
+        elif device_type_raw in (38, 502, 503, 0):
+            is_dimmable = True
+            _LOGGER.info(f"通过 deviceType={device_type_raw} 判断为调光灯")
+        # 通过 properties 中是否有 brightness 或 colortemp 字段判断
+        elif isinstance(properties, dict):
+            has_brightness = "brightness" in properties
+            has_colortemp = "colortemp" in properties
+            if has_brightness or has_colortemp:
+                is_dimmable = True
+                _LOGGER.info(f"通过 properties 判断为调光灯: brightness={has_brightness}, colortemp={has_colortemp}")
+        # classId=426/436 调光灯
+        elif category == DeviceCategory.UNKNOWN and class_id in (426, 436):
+            is_dimmable = True
+            _LOGGER.info(f"通过 classId={class_id} 判断为调光灯")
+
+        if is_dimmable:
+            if category in (DeviceCategory.DIMMABLE_LIGHT, DeviceCategory.ZIGBEE_DIMMABLE_LIGHT):
+                self._attr_supported_color_modes = {ColorMode.BRIGHTNESS}
+                self._attr_color_mode = ColorMode.BRIGHTNESS
+                _LOGGER.info(f"设置为 BRIGHTNESS 模式: category={category}")
+            elif category == DeviceCategory.FAST_MOVE_DIM_COLOR_LIGHT:
+                self._attr_supported_color_modes = {ColorMode.COLOR_TEMP}
+                self._attr_color_mode = ColorMode.COLOR_TEMP
+                self._min_mireds = 167  # 6000K
+                self._max_mireds = 370  # 2700K
+                self._attr_min_color_temp_kelvin = 2700
+                self._attr_max_color_temp_kelvin = 6000
+                _LOGGER.info(f"设置为 COLOR_TEMP 模式 (Fast Move): category={category}")
+            else:
+                self._attr_supported_color_modes = {ColorMode.COLOR_TEMP}
+                self._attr_color_mode = ColorMode.COLOR_TEMP
+                self._min_mireds = 154  # 6500K
+                self._max_mireds = 370  # 2700K
+                self._attr_min_color_temp_kelvin = 2700
+                self._attr_max_color_temp_kelvin = 6500
+                _LOGGER.info(f"设置为 COLOR_TEMP 模式: category={category}")
+        else:
+            self._attr_supported_color_modes = {ColorMode.ONOFF}
+            self._attr_color_mode = ColorMode.ONOFF
+            _LOGGER.info(f"设置为 ONOFF 模式")
+
+        _LOGGER.info(f"创建灯光实体: {self._attr_name}, supported_modes={self._attr_supported_color_modes}, is_dimmable={is_dimmable}, brightness={device.get('brightness')}, color_temp={device.get('color_temp')}")
+
+    @property
+    def is_on(self) -> bool:
+        state = self.coordinator.get_device_state(self._device_id)
+        return state.get("state", False) if state else False
+
+    @property
+    def available(self) -> bool:
+        state = self.coordinator.get_device_state(self._device_id)
+        return state.get("online", False) if state else False
+
+    @property
+    def brightness(self) -> Optional[int]:
+        # 亮度是灯的"参数"，不随开关状态消失。真机在 state=False（陈旧门控）
+        # 或刚关灯时仍会上报非零亮度；此前用 state 作前置判断会把 v0.7.5
+        # 特意保留下来的亮度重新屏蔽成 None（HA 界面亮度空白、无法调节）。
+        state = self.coordinator.get_device_state(self._device_id)
+        if state:
+            brightness = _to_int(state.get("brightness"))
+            if brightness is not None and brightness > 0:
+                if self._brightness_is_percent:
+                    # type=503 亮度范围 0-100，转换为 HA 的 0-255
+                    return min(int(brightness * 255 / 100), 255)
+                # type=38 亮度范围 0-255，直接返回
+                return min(brightness, 255)
+        return None
+
+    @property
+    def color_temp(self) -> Optional[int]:
+        # 同 brightness：色温与开关状态解耦，只要有值就展示（HA 需要 mireds）。
+        state = self.coordinator.get_device_state(self._device_id)
+        if state:
+            color_temp = _to_int(state.get("color_temp"))
+            if color_temp is not None and color_temp > 0:
+                return int(1000000 / color_temp)
+        return None
+
+    @property
+    def color_temp_kelvin(self) -> Optional[int]:
+        state = self.coordinator.get_device_state(self._device_id)
+        if state:
+            color_temp = _to_int(state.get("color_temp"))
+            if color_temp is not None and color_temp > 0:
+                return int(color_temp)
+        return None
+
+    @property
+    def min_mireds(self) -> int:
+        return self._min_mireds
+
+    @property
+    def max_mireds(self) -> int:
+        return self._max_mireds
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        """暴露真机下发的完整灯属性（亮度过渡 / 色温范围 / 主题 / 硬件信息…）。
+
+        全部来自 state 中保留的原始 ``properties``，通用提取、缺失跳过，
+        不参与控制。弥补 v0.7.2 只暴露 on/off + 亮度 + 色温的不足。
+        """
+        state = self.coordinator.get_device_state(self._device_id) or {}
+        attrs = extract_attributes(state)
+        # 灯当前工作模式（lightTopic.currentTopic）解析器已有专用字段，
+        # 这里保证即使走了不同解析分支也能展示。
+        light_mode = state.get("light_mode")
+        if light_mode not in (None, ""):
+            attrs["light_mode"] = light_mode
+        return attrs
+
+    @property
+    def device_info(self):
+        return {
+            "identifiers": {(DOMAIN, self._device.get("hub_device_id") or self._device_id)},
+            "name": self._device.get("hub_name") or self._device.get("device_name", self._device_id),
+            "manufacturer": MANUFACTURER,
+            "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+        }
+
+    async def async_turn_on(self, **kwargs) -> None:
+        state = self.coordinator.get_device_state(self._device_id)
+        current_state = state.get("state", False) if state else False
+
+        brightness = kwargs.get("brightness")
+        # HA 2024+ 优先传 color_temp_kelvin（开尔文），旧版本传 color_temp（mireds）
+        color_temp_mired = kwargs.get("color_temp")
+        color_temp_kelvin = kwargs.get("color_temp_kelvin")
+
+        # 统一转换为开尔文（设备协议使用开尔文）
+        color_temp_k = None
+        if color_temp_kelvin is not None:
+            color_temp_k = int(color_temp_kelvin)
+        elif color_temp_mired is not None and color_temp_mired > 0:
+            color_temp_k = int(1000000 / color_temp_mired)
+
+        _LOGGER.info(f"async_turn_on: kwargs={kwargs}, current_state={current_state}, color_temp_k={color_temp_k}")
+
+        if brightness is not None and color_temp_k is not None:
+            # HA brightness 范围 0-255
+            brightness_value = min(int(brightness), 255)
+            if brightness_value == 0:
+                brightness_value = 1
+            # type=503 设备亮度范围 0-100，需要转换
+            if self._brightness_is_percent:
+                device_brightness = max(1, int(brightness_value * 100 / 255))
+            else:
+                device_brightness = brightness_value
+            _LOGGER.info(f"同时设置亮度和色温: brightness={device_brightness}, color_temp={color_temp_k}K")
+            # 亮色温合并为单条复合指令（send_light_bri_ct），
+            # 避免两步连发导致控制响应错配/覆盖（P2-M1/M4）
+            await self.coordinator.async_set_light_param(
+                self._device_id, device_brightness, color_temp_k
+            )
+        elif brightness is not None:
+            brightness_value = min(int(brightness), 255)
+            if brightness_value == 0:
+                brightness_value = 1
+            # type=503 设备亮度范围 0-100，需要转换
+            if self._brightness_is_percent:
+                device_brightness = max(1, int(brightness_value * 100 / 255))
+            else:
+                device_brightness = brightness_value
+            _LOGGER.info(f"设置亮度: HA={brightness} -> 设备={device_brightness}")
+            # ssl_control_light_brightness 使用 order="on" 已经开灯，无需再调用 async_turn_on
+            await self.coordinator.async_set_brightness(self._device_id, device_brightness)
+        elif color_temp_k is not None:
+            _LOGGER.info(f"设置色温: {color_temp_k}K")
+            # ssl_control_light_colortemp 使用 order="fast color temperature" 已包含当前亮度
+            # 与 standalone 行为一致，不额外调用 async_turn_on
+            await self.coordinator.async_set_color_temp(self._device_id, color_temp_k)
+        else:
+            await self.coordinator.async_turn_on(self._device_id)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self.coordinator.async_turn_off(self._device_id)
+
+
+class OrviboClothesHorseLight(CoordinatorEntity, LightEntity):
+    """晾衣架照明 Light 实体（仅 on/off，无亮度色温）。"""
+    _attr_has_entity_name = True
+    _attr_supported_color_modes = {ColorMode.ONOFF}
+    _attr_color_mode = ColorMode.ONOFF
+
+    def __init__(self, coordinator: OrviboMeshCoordinator, device: dict):
+        super().__init__(coordinator)
+        self._device = device
+        self._device_id = device["device_id"]
+        self._attr_unique_id = f"orvibo_home_clothes_horse_light_{self._device_id}"
+        self._attr_name = "照明"
+        self._attr_icon = "mdi:lightbulb"
+
+    @property
+    def is_on(self) -> bool:
+        state = self.coordinator.get_device_state(self._device_id)
+        return state.get("lighting_state", False) if state else False
+
+    @property
+    def available(self) -> bool:
+        state = self.coordinator.get_device_state(self._device_id)
+        return state.get("online", False) if state else False
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        state = self.coordinator.get_device_state(self._device_id) or {}
+        return extract_attributes(state)
+
+    @property
+    def device_info(self):
+        return {
+            "identifiers": {(DOMAIN, self._device.get("hub_device_id") or self._device_id)},
+            "name": self._device.get("hub_name") or self._device.get("device_name", self._device_id),
+            "manufacturer": MANUFACTURER,
+            "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+        }
+
+    async def async_turn_on(self, **kwargs) -> None:
+        await self.coordinator.async_clothes_horse_control(self._device_id, "lighting", "on")
+
+    async def async_turn_off(self, **kwargs) -> None:
+        await self.coordinator.async_clothes_horse_control(self._device_id, "lighting", "off")
