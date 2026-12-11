@@ -109,7 +109,7 @@ class OrviboMotionSensor(OrviboBinarySensorBase):
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Motion Sensor"),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
 
@@ -137,7 +137,7 @@ class OrviboDoorWindowSensor(OrviboBinarySensorBase):
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Door Window Sensor"),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
 
@@ -165,7 +165,7 @@ class OrviboDoorLockDoorSensor(OrviboBinarySensorBase):
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Door Lock"),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
 
@@ -193,7 +193,7 @@ class OrviboSmokeSensor(OrviboBinarySensorBase):
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Smoke Sensor"),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
 
@@ -221,7 +221,7 @@ class OrviboEmergencyButton(OrviboBinarySensorBase):
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Emergency Button"),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
 
@@ -249,7 +249,7 @@ class OrviboWaterLeakSensor(OrviboBinarySensorBase):
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Water Leak Sensor"),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
 
@@ -277,7 +277,7 @@ class OrviboGasSensor(OrviboBinarySensorBase):
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Gas Sensor"),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
 
@@ -305,7 +305,7 @@ class OrviboDoorLockDoorbellSensor(OrviboBinarySensorBase):
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Door Lock"),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
 

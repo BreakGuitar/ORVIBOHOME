@@ -22,6 +22,7 @@ import re
 from typing import Any, Mapping
 
 from .device_types import DeviceCategory, classify_device
+from .known_device_models import identify_known_device
 
 # 大类键
 FAMILY_MIXPAD = "mixpad"
@@ -114,10 +115,10 @@ def display_model(device: Any) -> str | None:
         return "MixPad 内置音乐"
     if category in (DeviceCategory.MIXPAD_POWER_BASE, DeviceCategory.MIXPAD_4WAY_BASE):
         return "MixPad 供电底壳"
-    if category == DeviceCategory.MIX_SWITCH:
-        return "MixSwitch 超级开关"
-    if category == DeviceCategory.BACH_SWITCH:
-        return "Bach 开关面板"
+    # MIX_SWITCH / BACH_SWITCH 不再返回硬编码泛化名（"MixSwitch 超级开关" /
+    # "Bach 开关面板"）：让 resolve_model_display 走 PDI → 官方目录产品名，
+    # 显示真实型号（如"精灵智能开关（触屏版）"）。目录未命中时由
+    # _CATEGORY_MODEL_NAMES 按类别兜底。
     if category == DeviceCategory.BATH_HEATER:
         return "智能浴霸"
     if category == DeviceCategory.BATH_HEATER_LIGHT:
@@ -218,9 +219,46 @@ def build_product_name_index(devices: Any) -> dict[str, str]:
         props = _as_mapping(device.get("properties") or device.get("properties_merged"))
         pdi = _as_mapping(props.get("PhysicalDevInfo"))
         name = str(pdi.get("pruductName") or pdi.get("productName") or "").strip()
-        if name and name.lower() not in ("none", "null") and pid not in index:
+        # 云端 PDI 偶发占位值（notSet/null/none/unknown），不能当产品名，
+        # 否则通过 pid 索引污染同型号其它设备（真机：精灵触屏面板三路曾显示 notSet）。
+        if name.lower() in ("none", "null", "notset", "unknown", "-"):
+            name = ""
+        if name and pid not in index:
             index[pid] = name
     return index
+
+
+# 内置部件类：这些 device 是主控的一部分（音乐/底壳/浴霸照明），
+# 不能用其 model（往往与主控相同）套上整机目录名，否则会出现一堆同名整机。
+_SUB_COMPONENT_CATEGORIES = frozenset({
+    DeviceCategory.MUSIC_HOST,
+    DeviceCategory.MIXPAD_POWER_BASE,
+    DeviceCategory.MIXPAD_4WAY_BASE,
+    DeviceCategory.BATH_HEATER_LIGHT,
+})
+
+# 面板/网关的继电器回路类别：type=1 / type=501。当它们带 parent 时是
+# 主控的一路，同样不能套整机目录名（目录里该 model 登记的是整台开关）。
+_CHANNEL_CATEGORIES = frozenset({
+    DeviceCategory.SIMPLE_ZIGBEE_LIGHT,
+    DeviceCategory.MONO_LIGHT,
+})
+
+
+def _is_sub_component(device: Mapping[str, Any], category: DeviceCategory) -> bool:
+    """是否为内置部件或面板回路（应沿用类别标注，不套整机产品名）。"""
+    if category in _SUB_COMPONENT_CATEGORIES:
+        return True
+    if category in _CHANNEL_CATEGORIES:
+        parent = str(
+            device.get("parent_uid")
+            or device.get("parentId")
+            or device.get("parent_id")
+            or ""
+        ).strip()
+        if parent and parent != str(device.get("device_id") or "").strip():
+            return True
+    return False
 
 
 def resolve_model_display(
@@ -231,36 +269,39 @@ def resolve_model_display(
     优先级（全部基于属性结构/类别，不按房间或 deviceId 定制）：
     1. display_model 的特殊大类标注（MixPad/浴霸/窗帘/场景开关…）；
     2. PhysicalDevInfo.pruductName（云端拼写）或 productName（真实产品名）；
-    3. appliances.type（灯类产品的英文枚举，转成中文）；
-    4. 原始 model——仅当它不是 32 位 pid 哈希/纯数字串时才采用；
-    5. 同 pid 的 PDI 产品名（product_name_index，解决双通道同型号异名）；
-    6. 按 category 的可读型号名兜底。
+    3. 同 pid 的 PDI 产品名（product_name_index / 回填字段，解决双通道异名）；
+    4. 官方目录产品名（identify_known_device）——当以上证据都缺省时，整机与
+       独立设备用目录登记的真实产品名，取代泛化的类别兜底；内置部件与面板
+       回路除外（它们与主控共用 model，套整机名会产生一堆同名设备）；
+    5. appliances.type（灯类产品的英文枚举，转成中文）；
+    6. 原始 model——仅当它不是 32 位 pid 哈希/纯数字串时才采用；
+    7. 按 category 的可读型号名兜底。
 
     ``product_name_index`` 由 build_product_name_index(devices) 生成；缺省时
     行为与旧版一致，不影响单设备调用方。
     """
+    if not isinstance(device, Mapping):
+        return "Orvibo 智能设备"
+
+    category = classify_device(dict(device))
+    is_sub = _is_sub_component(device, category)
+
     special = display_model(device)
     if special:
         return special
-    if not isinstance(device, Mapping):
-        return "Orvibo 智能设备"
 
     props = _as_mapping(device.get("properties") or device.get("properties_merged"))
     pdi = _as_mapping(props.get("PhysicalDevInfo"))
     product_name = str(pdi.get("pruductName") or pdi.get("productName") or "").strip()
-    if product_name and product_name.lower() not in ("none", "null"):
+    if product_name and product_name.lower() not in (
+        "none", "null", "notset", "unknown", "-"
+    ):
         return product_name
 
-    appliance = _as_mapping(props.get("appliances"))
-    appliance_type = str(appliance.get("type") or "").strip()
-    if appliance_type:
-        return _APPLIANCE_MODEL_NAMES.get(appliance_type, appliance_type)
-
     raw_model = str(device.get("model") or "").strip()
-    if raw_model and not _OPAQUE_MODEL.fullmatch(raw_model):
-        return raw_model
 
     # 同 pid 不同协议通道：用有 PDI 记录的产品名统一显示（仅展示层）。
+    # 显式索引/回填字段是调用方给出的"同型号统一名"证据，优先于静态目录。
     # 两条路径：显式索引（resolve_hubs 注入）或设备字典上已回填的字段
     # （device_inventory 回填，供诊断/导出等单设备调用方共享同一显示名）。
     if product_name_index and raw_model:
@@ -268,10 +309,31 @@ def resolve_model_display(
         if unified:
             return unified
     backfilled = str(device.get("product_name_display") or "").strip()
-    if backfilled and backfilled.lower() not in ("none", "null"):
+    if backfilled and backfilled.lower() not in ("none", "null", "notset"):
         return backfilled
 
-    category = classify_device(dict(device))
+    # 官方目录产品名：无云端 PDI、也无同型号索引时，整机/独立设备用目录
+    # 登记的真实产品名，取代泛化的类别兜底。部件与回路共用主控 model，
+    # 跳过，避免把继电器回路标成整台开关。
+    if not is_sub:
+        known = identify_known_device(device)
+        if known is not None:
+            name = str(known.display_name or "").strip()
+            if name and name.lower() not in ("none", "null", "notset"):
+                return name
+
+    appliance = _as_mapping(props.get("appliances"))
+    appliance_type = str(appliance.get("type") or "").strip()
+    if appliance_type:
+        return _APPLIANCE_MODEL_NAMES.get(appliance_type, appliance_type)
+
+    # 部件/回路与主控共用 model（如触屏面板 pid），原始串对用户无意义；
+    # 面板主控（MixSwitch/Bach）的 model 同样是 pid 串，也不暴露原始值。
+    # 这些设备一律按类别兜底名显示。
+    skip_raw = is_sub or category in (DeviceCategory.MIX_SWITCH, DeviceCategory.BACH_SWITCH)
+    if raw_model and not _OPAQUE_MODEL.fullmatch(raw_model) and not skip_raw:
+        return raw_model
+
     return _CATEGORY_MODEL_NAMES.get(category, "Orvibo 智能设备")
 
 

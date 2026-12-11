@@ -90,8 +90,7 @@ class OrviboSceneButton(CoordinatorEntity, ButtonEntity):
             "model": self._device.get("hub_model_display")
             or resolve_model_display(self._device),
             "sw_version": self._device.get("hub_sw_version")
-            or resolve_firmware_version(self._device)
-            or "1.0",
+            or resolve_firmware_version(self._device),
         }
 
     @property

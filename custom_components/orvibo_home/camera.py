@@ -19,10 +19,11 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, MANUFACTURER
 from .coordinator import OrviboMeshCoordinator
 from .capabilities import capability_for
 from .selection import device_selected_for_entity, selected_device_ids
+from .device_display import resolve_firmware_version, resolve_model_display
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -84,7 +85,9 @@ class OrviboLockSnapshotCamera(CoordinatorEntity, Camera):
         return {
             "identifiers": {(DOMAIN, self._device.get("hub_device_id") or self._device_id)},
             "name": self._device.get("hub_name") or self._device.get("device_name", "Orvibo Door Lock"),
-            "manufacturer": "ORVIBO",
-            "model": "Smart Lock",
-            "sw_version": "1.0",
+            "manufacturer": MANUFACTURER,
+            "model": self._device.get("hub_model_display")
+            or resolve_model_display(self._device),
+            "sw_version": self._device.get("hub_sw_version")
+            or resolve_firmware_version(self._device),
         }

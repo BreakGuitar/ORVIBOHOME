@@ -177,6 +177,44 @@ def build_bath_heater_parent_map(
     return result
 
 
+def build_panel_parent_map(devices: list[Mapping[str, Any]]) -> dict[str, str]:
+    """返回 device_id -> 面板主控 device_id（parent 明确指向面板主控时）。
+
+    真机证据（精灵智能开关·触屏版 T54W3W，主控 type=518/sub=1018）：
+    面板与三路回路（type=501/sub=1007）的 ``extAddr`` 全为空，无法用 extAddr
+    归并；但回路 raw 记录带 ``parentId``、设备字典带 ``parent_uid``，明确指向
+    面板主控。这与浴霸照明（``build_bath_heater_parent_map``）是同一种显式
+    父子键，只是宿主从浴霸主机扩展为任意墙壁面板主控。
+
+    为避免误伤：
+      1. parent 必须确实指向一台 ``is_panel_parent`` 设备（135/136/137/143/518）；
+      2. child 自身 ``ext_addr`` 必须为空——有 extAddr 的回路已被 ExtAddr 路径
+         正确归并，无需（也不能）改走 parent 路径，否则会把 M2 底壳回路、
+         独立 MixSwitch 回路错误地拽到其 parent 上。
+    纯拓扑判定，不依赖房间名、型号或具体 deviceId。
+    """
+    by_id = {
+        _text(device.get("device_id")): device
+        for device in devices
+        if isinstance(device, Mapping)
+    }
+    result: dict[str, str] = {}
+    for device in devices:
+        if not isinstance(device, Mapping):
+            continue
+        device_id = _text(device.get("device_id"))
+        # 有 extAddr 的回路走既有 ExtAddr 归并，不参与 parent 归并
+        if _text(device.get("ext_addr")):
+            continue
+        parent = _text(device.get("parent_uid")) or _text(device.get("parentId"))
+        if not parent or parent == device_id:
+            continue
+        parent_device = by_id.get(parent)
+        if parent_device is not None and is_panel_parent(parent_device):
+            result[device_id] = parent
+    return result
+
+
 def is_panel_family(device: Mapping[str, Any]) -> bool:
     """是否属于面板类设备（主控、回路、音乐、底壳）。
 
@@ -377,6 +415,7 @@ def resolve_hub(
     gateway_base_extaddrs: Mapping[str, frozenset[str]] | None = None,
     bath_heater_parents: Mapping[str, str] | None = None,
     product_name_index: Mapping[str, str] | None = None,
+    panel_parents: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """推导单台设备的 HA 设备身份。
 
@@ -419,11 +458,23 @@ def resolve_hub(
             hub_name = _text(parent_device.get("device_name")) or hub_name
             hub_model = _text(parent_device.get("model")) or hub_model
 
+    # 主路径 0b：无 extAddr 的面板回路按 parentId 归到面板主控（触屏三开面板）。
+    # 与浴霸路径同级、优先级高于房间网关：parent 是显式父子键，且这些子设备
+    # extAddr 为空，网关/extAddr 路径都不会命中；build_panel_parent_map 已确保
+    # 只收录 parent 指向面板主控、且自身无 extAddr 的设备，不会误伤其它回路。
+    panel_parent = (panel_parents or {}).get(device_id)
+    if not bath_parent and panel_parent:
+        parent_device = by_id.get(panel_parent)
+        if parent_device is not None:
+            hub_id = panel_parent
+            hub_name = _text(parent_device.get("device_name")) or hub_name
+            hub_model = _text(parent_device.get("model")) or hub_model
+
     # 主路径 1：只归并中控主机“自身”的部件。独立 MixSwitch / Bach 面板即使
     # 与它同房间也保持独立，不能因为 roomId 相同就被吞进 M2。
     # 已按 parentId 归到浴霸的子设备不再重复参与房间中控归并。
     attach_to_gateway = False
-    if not bath_parent and gateway_id and gateway_id != device_id:
+    if not bath_parent and not panel_parent and gateway_id and gateway_id != device_id:
         if is_music_host(device) or is_panel_base(device):
             attach_to_gateway = True
         elif is_panel_channel(device) and ext_addr and ext_addr in gateway_base_exts:
@@ -437,7 +488,7 @@ def resolve_hub(
             hub_model = _text(gateway.get("model")) or hub_model
 
     # 主路径 2：其余情况（含独立墙壁面板及其回路、无中控房间）按 extAddr 归并。
-    elif not bath_parent and ext_addr and extaddr_groups:
+    elif not bath_parent and not panel_parent and ext_addr and extaddr_groups:
         members = extaddr_groups.get(ext_addr, ())
         if device_id in members and len(members) > 1:
             hub = _choose_hub_device([by_id[m] for m in members if m in by_id], by_id)
@@ -505,6 +556,7 @@ def resolve_hubs(devices: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         )
 
     bath_heater_parents = build_bath_heater_parent_map(devices)
+    panel_parents = build_panel_parent_map(devices)
 
     # 同 pid 的双通道灯（type=38 裸值 / type=503 带 PDI）统一显示名索引。
     product_name_index = build_product_name_index(devices)
@@ -521,6 +573,7 @@ def resolve_hubs(devices: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             gateway_base_extaddrs,
             bath_heater_parents,
             product_name_index,
+            panel_parents,
         )
         for device_id, device in by_id.items()
     }

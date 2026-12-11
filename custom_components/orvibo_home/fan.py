@@ -64,7 +64,7 @@ class OrviboVentilationFan(CoordinatorEntity, FanEntity):
             "identifiers": {(DOMAIN, self._device.get("hub_device_id") or self._device_id)},
             "name": self._device.get("hub_name") or self._attr_name,
             "model": device.get("hub_model_display") or resolve_model_display(device),
-            "sw_version": device.get("hub_sw_version") or resolve_firmware_version(device) or "1.0",
+            "sw_version": device.get("hub_sw_version") or resolve_firmware_version(device),
             "manufacturer": MANUFACTURER,
         }
 

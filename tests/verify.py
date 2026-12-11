@@ -28,7 +28,10 @@ from orvibo_home.device_types import (  # noqa: E402
     platforms_for_device,
 )
 from orvibo_home.capabilities import capability_for  # noqa: E402
-from orvibo_home.device_identity import resolve_hubs  # noqa: E402
+from orvibo_home.device_identity import (  # noqa: E402
+    build_panel_parent_map,
+    resolve_hubs,
+)
 from orvibo_home.const import DEVICE_TYPE_MAP  # noqa: E402
 from orvibo_home.protocol import OrviboDevice, device_to_dict  # noqa: E402
 from orvibo_home.known_device_models import identify_known_device  # noqa: E402
@@ -363,7 +366,8 @@ check("可读型号 Mini", display_model(_mixpad_mini), "MixPad 中控主机 · 
 check("可读型号 MX", display_model(_mixpad_x), "MixPad 中控主机 · MX")
 check("可读型号 音乐", display_model(_music), "MixPad 内置音乐")
 check("可读型号 底壳", display_model(_base1), "MixPad 供电底壳")
-check("可读型号 MixSwitch 非哈希", display_model(_mixsw), "MixSwitch 超级开关")
+# MixSwitch 主控不再用硬编码泛化标注，改由 resolve_model_display 走目录产品名
+check("MixSwitch型号用目录产品名", resolve_model_display(_mixsw), "MixSwitch 超级智能开关（二开）")
 check("可读型号 普通灯沿用原值", display_model({"device_type_raw": 1, "model": "LIGHT-X"}), None)
 
 check("区域名 MixPad", family_area_name(FAMILY_MIXPAD), "MixPad 中控面板")
@@ -754,8 +758,9 @@ _strip = {
 }
 check("灯带型号用产品名而非pid", resolve_model_display(_strip), "色温灯")
 check("灯带固件来自PDI", resolve_firmware_version(_strip), "6.5.9")
-check("无PDI时原始model被过滤", resolve_model_display({
-    "device_type_raw": 1, "sub_device_type": 11, "model": _HEX_MODEL, "properties": {}}), "Zigbee 智能灯")
+# 32 位 pid 哈希不暴露原始值：无 PDI 时回落官方目录产品名（仍非原始哈希）
+check("无PDI时原始model被目录名取代", resolve_model_display({
+    "device_type_raw": 1, "sub_device_type": 11, "model": _HEX_MODEL, "properties": {}}), "高性能智能灯带控制器")
 check("纯数字model被过滤", resolve_model_display({
     "device_type_raw": 38, "model": "1234567890", "properties": {}}), "调光调色灯")
 check("可读原始model保留", resolve_model_display({
@@ -1426,8 +1431,8 @@ check("pid产品名索引建立", _idx.get(_PID_STRIP), "色温灯")
 # type38 灯用索引显示成"色温灯"（与 type503 一致），不再显示"调光调色灯"
 check("type38灯按pid统一显示", resolve_model_display(_t38_light, _idx), "色温灯")
 check("type503灯仍显示产品名", resolve_model_display(_t503_light, _idx), "色温灯")
-# 不传索引时行为与旧版一致（单设备调用方不受影响）
-check("无索引时type38仍走类别名", resolve_model_display(_t38_light), "调光调色灯")
+# 不传索引时：目录命中则用目录产品名，未命中才走类别兜底
+check("无索引时type38走目录产品名", resolve_model_display(_t38_light), "高性能智能灯带控制器")
 # 分类不变 → 控制路由不变（这是"只统一显示、不动控制"的核心保证）
 check("type38分类仍为调光调色灯", classify_device(_t38_light).value, "dim_color_light")
 check("type503分类仍为色温灯带", classify_device(_t503_light).value, "cct_light_strip")
@@ -1468,10 +1473,10 @@ check(
     "回填不改原始model",
     _backfill_devices[0].get("model"), _PID_STRIP)
 
-# 19) V1.0.0 发布检查：命名 / 链接 / 版本 / 署名 / 证书剔除 / 无场景硬编码
+# 19) V1.0.1 发布检查：命名 / 链接 / 版本 / 署名 / 证书剔除 / 无场景硬编码
 _manifest = json.loads((_PKG_DIR / "manifest.json").read_text(encoding="utf-8"))
 check("manifest显示名统一", _manifest["name"], "ORVIBO HOME")
-check("manifest版本统一", _manifest["version"], "1.0.0")
+check("manifest版本统一", _manifest["version"], "1.0.1")
 check("manifest作者统一", _manifest["codeowners"], ["@Breakguitar"])
 check(
     "manifest文档链接统一",
@@ -1528,6 +1533,49 @@ check(
         not any(word in text for word in _ROOM_WORDS)
         for text in _runtime_code_texts
     ), True)
+
+# ---- 精灵智能开关（触屏版）三开面板：parent 父子归并 + 目录产品名 ----
+# 真机：主控 type=518/sub=1018，三回路 type=501/sub=1007，extAddr 全空，
+# 回路 parentId 指向主控。旧逻辑靠 extAddr 归并失效 → 被拆成 4 个独立设备。
+_touch_panel = [
+    {"device_id": "tp-hub", "device_name": "智能开关", "device_type_raw": 518,
+     "sub_device_type": 1018, "model": "20000007d4", "ext_addr": "", "room_id": "rTp"},
+    {"device_id": "tp-c1", "device_name": "灯1", "device_type_raw": 501,
+     "sub_device_type": 1007, "model": "20000007d4", "ext_addr": "",
+     "parent_uid": "tp-hub", "room_id": "rTp"},
+    {"device_id": "tp-c2", "device_name": "灯2", "device_type_raw": 501,
+     "sub_device_type": 1007, "model": "20000007d4", "ext_addr": "",
+     "parent_uid": "tp-hub", "room_id": "rTp"},
+    {"device_id": "tp-c3", "device_name": "灯3", "device_type_raw": 501,
+     "sub_device_type": 1007, "model": "20000007d4", "ext_addr": "",
+     "parent_uid": "tp-hub", "room_id": "rTp"},
+]
+_tp_parent_map = build_panel_parent_map(_touch_panel)
+check("触屏面板三回路被识别为parent子设备",
+      sorted(_tp_parent_map.values()), ["tp-hub", "tp-hub", "tp-hub"])
+_tp_hubs = resolve_hubs(_touch_panel)
+check("触屏面板三回路归到同一hub",
+      [_tp_hubs[f"tp-c{i}"]["hub_device_id"] for i in (1, 2, 3)],
+      ["tp-hub", "tp-hub", "tp-hub"])
+check("触屏面板回路不是独立hub",
+      [_tp_hubs[f"tp-c{i}"]["is_hub"] for i in (1, 2, 3)], [False, False, False])
+check("触屏面板型号用官方目录名",
+      _tp_hubs["tp-hub"]["hub_model_display"], "精灵智能开关（触屏版）")
+# 负向：带 extAddr 的回路不得被 parent 规则误伤（M2 底壳回路走 extAddr 归并）
+_ext_child = [
+    {"device_id": "ec-hub", "device_name": "面板", "device_type_raw": 143,
+     "sub_device_type": -2, "model": "MIXW", "ext_addr": "EXT9", "room_id": "rE"},
+    {"device_id": "ec-ch", "device_name": "开关1", "device_type_raw": 1,
+     "sub_device_type": 11, "model": "MIXW", "ext_addr": "EXT9",
+     "parent_uid": "ec-hub", "room_id": "rE"},
+]
+check("有extAddr的回路不被parent规则误伤",
+      build_panel_parent_map(_ext_child), {})
+# 目录产品名 vs 部件/回路：回路不套整机名
+check("面板回路不套整机目录名",
+      resolve_model_display({"device_type_raw": 501, "sub_device_type": 1007,
+                             "model": "20000007d4", "parent_uid": "tp-hub",
+                             "device_id": "tp-c1"}), "智能单色灯")
 
 print()
 if failures:

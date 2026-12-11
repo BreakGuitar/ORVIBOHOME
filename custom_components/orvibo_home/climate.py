@@ -141,7 +141,7 @@ class OrviboFanCoilAC(CoordinatorEntity, ClimateEntity):
             "name": self._device.get("hub_name") or self._device.get("device_name", self._device_id),
             "manufacturer": MANUFACTURER,
             "model": self._device.get("hub_model_display") or resolve_model_display(self._device),
-            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device) or "1.0",
+            "sw_version": self._device.get("hub_sw_version") or resolve_firmware_version(self._device),
         }
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
