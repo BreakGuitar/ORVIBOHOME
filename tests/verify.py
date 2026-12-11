@@ -756,7 +756,7 @@ _strip = {
     "properties": {"PhysicalDevInfo": {
         "pruductName": "色温灯", "firmwareVersion": "6.5.9", "pid": _HEX_MODEL}},
 }
-check("灯带型号用产品名而非pid", resolve_model_display(_strip), "色温灯")
+check("泛化PDI色温灯被官方目录名取代", resolve_model_display(_strip), "高性能智能灯带控制器")
 check("灯带固件来自PDI", resolve_firmware_version(_strip), "6.5.9")
 # 32 位 pid 哈希不暴露原始值：无 PDI 时回落官方目录产品名（仍非原始哈希）
 check("无PDI时原始model被目录名取代", resolve_model_display({
@@ -792,7 +792,7 @@ _ident_dev = {
     "properties": {"PhysicalDevInfo": {"pruductName": "色温灯", "firmwareVersion": "6.5.9"}},
 }
 _ident = resolve_hubs([_ident_dev])["w-test-strip"]
-check("hub型号显示可读", _ident.get("hub_model_display"), "色温灯")
+check("hub型号显示官方目录名", _ident.get("hub_model_display"), "高性能智能灯带控制器")
 check("hub固件版本派生", _ident.get("hub_sw_version"), "6.5.9")
 
 
@@ -837,7 +837,7 @@ _enriched = _dump_devs(
 )
 check("导出设备数正确", len(_enriched), 1)
 _e = _enriched[0]
-check("导出型号可读", _e.get("display_model"), "色温灯")
+check("导出型号用官方目录名", _e.get("display_model"), "高性能智能灯带控制器")
 check("导出固件版本", _e.get("firmware_version"), "6.5.9")
 check("导出归一化属性", _e.get("product_name"), "色温灯")
 check("导出运行时状态", _e.get("runtime_state", {}).get("state"), True)
@@ -1413,9 +1413,9 @@ check(
     None,
 )
 
-# 18b) 同 pid 双通道灯：索引统一显示名，分类/控制协议不受影响
+# 18b) 同 pid 双通道灯：泛化 PDI 名不进索引，官方目录名优先，分类/控制不变
 _PID_STRIP = "f731c19a484c419282051494ceecd66a"
-# type=503 带 PDI 产品名="色温灯"；type=38 同 pid 但 properties 空
+# type=503 带 PDI 产品名="色温灯"（泛化品类）；type=38 同 pid 但 properties 空
 _t38_light = {
     "device_id": "d-t38", "device_name": "吊顶灯带1", "device_type_raw": 38,
     "sub_device_type": 13, "model": _PID_STRIP, "properties": {}, "settings": {},
@@ -1427,23 +1427,21 @@ _t503_light = {
     "settings": {},
 }
 _idx = build_product_name_index([_t38_light, _t503_light])
-check("pid产品名索引建立", _idx.get(_PID_STRIP), "色温灯")
-# type38 灯用索引显示成"色温灯"（与 type503 一致），不再显示"调光调色灯"
-check("type38灯按pid统一显示", resolve_model_display(_t38_light, _idx), "色温灯")
-check("type503灯仍显示产品名", resolve_model_display(_t503_light, _idx), "色温灯")
-# 不传索引时：目录命中则用目录产品名，未命中才走类别兜底
+check("泛化PDI不进pid索引", _idx.get(_PID_STRIP), None)
+check("type38灯走官方目录名", resolve_model_display(_t38_light, _idx), "高性能智能灯带控制器")
+check("type503灯泛化PDI被目录名取代", resolve_model_display(_t503_light, _idx), "高性能智能灯带控制器")
 check("无索引时type38走目录产品名", resolve_model_display(_t38_light), "高性能智能灯带控制器")
 # 分类不变 → 控制路由不变（这是"只统一显示、不动控制"的核心保证）
 check("type38分类仍为调光调色灯", classify_device(_t38_light).value, "dim_color_light")
 check("type503分类仍为色温灯带", classify_device(_t503_light).value, "cct_light_strip")
-# resolve_hubs 注入索引后 hub_model_display 统一
+# resolve_hubs 注入索引后 hub_model_display 走官方目录名
 _hubs_lights = resolve_hubs([_t38_light, _t503_light])
 check(
-    "hub显示名统一(type38)",
-    _hubs_lights["d-t38"].get("hub_model_display"), "色温灯")
+    "hub显示名走目录(type38)",
+    _hubs_lights["d-t38"].get("hub_model_display"), "高性能智能灯带控制器")
 check(
-    "hub显示名统一(type503)",
-    _hubs_lights["w-t503"].get("hub_model_display"), "色温灯")
+    "hub显示名走目录(type503)",
+    _hubs_lights["w-t503"].get("hub_model_display"), "高性能智能灯带控制器")
 # 无 PDI 证据的 pid 不臆造，仍走类别兜底
 check(
     "无PDI证据不臆造显示名",
@@ -1452,20 +1450,34 @@ check(
     }, build_product_name_index([{"device_type_raw": 38, "model": "b" * 32, "properties": {}}])),
     "调光调色灯",
 )
-# 18c) 回填链路：诊断/导出等单设备调用方也拿到统一显示名
+# 18c) 回填链路：泛化名不再投毒，具体名仍可用，目录名永远优先
 _backfill_devices = [
     dict(_t38_light), dict(_t503_light),
 ]
 _backfill_product_name_display(_backfill_devices)
 check(
-    "回填字段写到type38灯",
-    _backfill_devices[0].get("product_name_display"), "色温灯")
+    "泛化PDI不写回填字段",
+    _backfill_devices[0].get("product_name_display"), None)
 check(
-    "回填后单设备显示统一",
-    resolve_model_display(_backfill_devices[0]), "色温灯")
+    "回填后单设备显示目录名",
+    resolve_model_display(_backfill_devices[0]), "高性能智能灯带控制器")
 check(
     "type503不被回填覆盖(自身PDI优先)",
     _backfill_devices[1].get("product_name_display"), None)
+check(
+    "旧缓存泛化回填被忽略",
+    resolve_model_display({**_t38_light, "product_name_display": "色温灯"}),
+    "高性能智能灯带控制器")
+check(
+    "官方目录名优先于具体回填名",
+    resolve_model_display({**_t38_light, "product_name_display": "某个回填名"}),
+    "高性能智能灯带控制器")
+check(
+    "具体PDI产品名仍保留",
+    resolve_model_display({
+        "device_type_raw": 38, "model": "c" * 32,
+        "properties": {"PhysicalDevInfo": {"pruductName": "真实定制灯"}},
+    }), "真实定制灯")
 check(
     "回填不改分类",
     classify_device(_backfill_devices[0]).value, "dim_color_light")
@@ -1473,10 +1485,61 @@ check(
     "回填不改原始model",
     _backfill_devices[0].get("model"), _PID_STRIP)
 
-# 19) V1.0.1 发布检查：命名 / 链接 / 版本 / 署名 / 证书剔除 / 无场景硬编码
+# 18d) V1.0.2 回归：真机 4 组 pid 的泛化"色温灯"必须让位给官方目录名
+_pid_expectations = (
+    ("13da53959fca4bc881242a39733ea7cc", 38, 4, "智能磁吸灯系列"),
+    ("f731c19a484c419282051494ceecd66a", 503, 436, "高性能智能灯带控制器"),
+    ("9ff5a780c5a4470d9087175c71d50f92", 38, 6, "防眩智能射灯"),
+    ("294339fdc9b04613bb6cf1569305b78c", 503, 436, "智能射灯"),
+)
+for _pid, _dtype, _subtype, _expected in _pid_expectations:
+    _dev = {
+        "device_id": f"generic-{_pid[:8]}", "device_name": "灯",
+        "device_type_raw": _dtype, "sub_device_type": _subtype, "model": _pid,
+        "properties": {"PhysicalDevInfo": {"pruductName": "色温灯", "pid": _pid}},
+    }
+    check(
+        f"pid[{_pid[:8]}]泛化PDI走目录名",
+        resolve_model_display(_dev), _expected)
+    check(
+        f"pid[{_pid[:8]}]泛化PDI不建索引",
+        build_product_name_index([_dev]).get(_pid), None)
+
+# 18e) 显示层归并：同一款 T40W3Z 三开的两个 pid 显示统一，且不误伤异产品线
+_CANON_3GANG = "MixSwitch 超级智能开关（三开）"
+_PID_3GANG_SUPER = "f3be30b8c43c44da85aac622e5b56111"
+_PID_3GANG_PLAIN = "f58591161f344ccea242688a6de7d25d"
+_PID_3GANG_C1 = "cd2615bafa7d405585f816365c23bbd2"  # 经典系列智能开关 C1（三开）
+for _tag, _pid in (("超级pid", _PID_3GANG_SUPER), ("普通pid", _PID_3GANG_PLAIN)):
+    _sw = {
+        "device_id": f"3g-{_pid[:6]}", "device_name": "三开",
+        "device_type_raw": 137, "sub_device_type": -2, "model": _pid,
+        "properties": {},
+    }
+    check(f"{_tag}三开主控统一显示", resolve_model_display(_sw), _CANON_3GANG)
+    # 回路共用主控 pid（type=1，无 parent 时也会命中目录）同样统一
+    _ch = dict(_sw, device_type_raw=1, sub_device_type=11)
+    check(f"{_tag}三开回路统一显示", resolve_model_display(_ch), _CANON_3GANG)
+    # 分类不受显示归并影响：主控仍 mix_switch，回路仍灯
+    check(f"{_tag}三开主控分类不变", classify_device(_sw).value, "mix_switch")
+    check(f"{_tag}三开回路分类不变", classify_device(_ch).value, "simple_zigbee_light")
+# 同样挂 T40W3Z、但名字属于"经典系列 C1"的条目不得被归并
+_c1 = {
+    "device_id": "c1-3g", "device_name": "经典C1三开",
+    "device_type_raw": 137, "sub_device_type": -2, "model": _PID_3GANG_C1,
+    "properties": {},
+}
+check("经典系列C1不被误归并", resolve_model_display(_c1), "经典系列智能开关 C1（三开）")
+# 二开/四开不受影响（不同 internal_models）
+check("二开显示不被动", resolve_model_display({
+    "device_type_raw": 136, "sub_device_type": -2,
+    "model": "2e13af8e17434961be98f055d68c2166", "properties": {},
+}), "MixSwitch 超级智能开关（二开）")
+
+# 19) V1.0.3 发布检查：命名 / 链接 / 版本 / 署名 / 证书剔除 / 无场景硬编码
 _manifest = json.loads((_PKG_DIR / "manifest.json").read_text(encoding="utf-8"))
 check("manifest显示名统一", _manifest["name"], "ORVIBO HOME")
-check("manifest版本统一", _manifest["version"], "1.0.1")
+check("manifest版本统一", _manifest["version"], "1.0.3")
 check("manifest作者统一", _manifest["codeowners"], ["@Breakguitar"])
 check(
     "manifest文档链接统一",

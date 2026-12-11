@@ -2,7 +2,7 @@
 
 Home Assistant 自定义集成，用于接入欧瑞博（ORVIBO / 智家365 / HomeMate）家庭设备。
 
-- 版本：**1.0.1**（2026-12-12）
+- 版本：**1.0.3**（2026-12-12）
 - 集成域名：`orvibo_home`
 - HA 显示名：`ORVIBO HOME`
 - 许可证：MIT（见 [LICENSE](LICENSE)）

@@ -22,7 +22,7 @@ import re
 from typing import Any, Mapping
 
 from .device_types import DeviceCategory, classify_device
-from .known_device_models import identify_known_device
+from .known_device_models import KnownDeviceModel, identify_known_device
 
 # 大类键
 FAMILY_MIXPAD = "mixpad"
@@ -190,6 +190,19 @@ _APPLIANCE_MODEL_NAMES: dict[str, str] = {
     "Downlight": "筒灯",
 }
 
+# 云端 PhysicalDevInfo.pruductName 偶发只写品类而非真实产品名（真机：
+# type=503 的射灯/灯带/磁吸模块统一写"色温灯"）。这些值不能进入 pid 索引，
+# 也不能覆盖官方目录里的具体产品名。占位值与类别兜底名一并视为泛化名。
+_GENERIC_PRODUCT_NAME_VALUES = frozenset(
+    {"色温灯", "智能灯", "灯", "灯带", "none", "null", "notset", "unknown", "-"}
+) | frozenset(name.lower() for name in _CATEGORY_MODEL_NAMES.values())
+
+
+def _is_generic_product_name(name: Any) -> bool:
+    """是否为占位/泛化品类名（不是可信的产品身份名）。"""
+    text = str(name or "").strip().lower()
+    return not text or text in _GENERIC_PRODUCT_NAME_VALUES
+
 
 def _as_mapping(value: Any) -> Mapping:
     return value if isinstance(value, Mapping) else {}
@@ -219,9 +232,10 @@ def build_product_name_index(devices: Any) -> dict[str, str]:
         props = _as_mapping(device.get("properties") or device.get("properties_merged"))
         pdi = _as_mapping(props.get("PhysicalDevInfo"))
         name = str(pdi.get("pruductName") or pdi.get("productName") or "").strip()
-        # 云端 PDI 偶发占位值（notSet/null/none/unknown），不能当产品名，
-        # 否则通过 pid 索引污染同型号其它设备（真机：精灵触屏面板三路曾显示 notSet）。
-        if name.lower() in ("none", "null", "notset", "unknown", "-"):
+        # 云端 PDI 偶发占位值（notSet/null/none/unknown）或泛化品类词
+        # （真机 type=503 的"色温灯"）都不能当产品名：同样会经 pid 索引
+        # 污染同型号其它设备，压掉官方目录里的真实产品名。
+        if _is_generic_product_name(name):
             name = ""
         if name and pid not in index:
             index[pid] = name
@@ -261,6 +275,34 @@ def _is_sub_component(device: Mapping[str, Any], category: DeviceCategory) -> bo
     return False
 
 
+# 显示层归并：官方目录把同一款物理三开硬件（内部型号 T40W3Z）登记成多个 pid，
+# 且 names[0] 不一致——有的写"超级智能开关（三开）"，有的写"智能开关（三开）"。
+# 这些 pid 控制协议完全相同，只是云端分配的产品 id 不同，
+# 不该在 HA 里显示成两个型号。这里按"目录条目的 internal_models 含 T40W3Z
+# 且规范名属于 MixSwitch 家族"统一显示为带"超级"的规范名。
+#
+# 只用目录元数据判定，不硬编码具体 pid / 房间 / deviceId：换账号同样成立。
+# 关键约束：必须同时满足 MixSwitch 家族 + T40W3Z，避免误伤目录里同样挂
+# T40W3Z 但属于其它产品线的条目（如"经典系列智能开关 C1（三开）"）。
+_CANONICAL_MIXSWITCH_3GANG = "MixSwitch 超级智能开关（三开）"
+_MIXSWITCH_NAME_PREFIX = "MixSwitch"
+_T40W3Z_TOKEN = "T40W3Z"
+
+
+def _canonical_catalog_name(known: KnownDeviceModel) -> str:
+    """返回目录产品名；T40W3Z 的 MixSwitch 三开统一为规范名。"""
+    name = str(known.display_name or "").strip()
+    if not name.startswith(_MIXSWITCH_NAME_PREFIX):
+        return name
+    for internal in known.internal_models:
+        # internal_models 可能是 "T40W3Z/T40W3ZG/T40W3ZW" 这类斜杠串，
+        # 按分隔符拆开逐一比对，避免 T40W3ZG 被误判为 T40W3Z。
+        for token in re.split(r"[/、,，\s]+", str(internal).strip()):
+            if token.upper() == _T40W3Z_TOKEN:
+                return _CANONICAL_MIXSWITCH_3GANG
+    return name
+
+
 def resolve_model_display(
     device: Any, product_name_index: Mapping[str, str] | None = None
 ) -> str:
@@ -268,11 +310,12 @@ def resolve_model_display(
 
     优先级（全部基于属性结构/类别，不按房间或 deviceId 定制）：
     1. display_model 的特殊大类标注（MixPad/浴霸/窗帘/场景开关…）；
-    2. PhysicalDevInfo.pruductName（云端拼写）或 productName（真实产品名）；
-    3. 同 pid 的 PDI 产品名（product_name_index / 回填字段，解决双通道异名）；
-    4. 官方目录产品名（identify_known_device）——当以上证据都缺省时，整机与
-       独立设备用目录登记的真实产品名，取代泛化的类别兜底；内置部件与面板
-       回路除外（它们与主控共用 model，套整机名会产生一堆同名设备）；
+    2. PhysicalDevInfo.pruductName（云端拼写）或 productName（真实产品名），
+       仅当它不是占位值/泛化品类词（如"色温灯"）时采用；
+    3. 官方目录产品名（identify_known_device）——整机与独立设备用目录登记
+       的真实产品名，优先于任何同 pid 回填名；内置部件与面板回路除外
+       （它们与主控共用 model，套整机名会产生一堆同名设备）；
+    4. 同 pid 的具体 PDI 产品名（product_name_index / 回填字段，解决双通道异名）；
     5. appliances.type（灯类产品的英文枚举，转成中文）；
     6. 原始 model——仅当它不是 32 位 pid 哈希/纯数字串时才采用；
     7. 按 category 的可读型号名兜底。
@@ -293,34 +336,32 @@ def resolve_model_display(
     props = _as_mapping(device.get("properties") or device.get("properties_merged"))
     pdi = _as_mapping(props.get("PhysicalDevInfo"))
     product_name = str(pdi.get("pruductName") or pdi.get("productName") or "").strip()
-    if product_name and product_name.lower() not in (
-        "none", "null", "notset", "unknown", "-"
-    ):
+    if product_name and not _is_generic_product_name(product_name):
         return product_name
 
     raw_model = str(device.get("model") or "").strip()
 
-    # 同 pid 不同协议通道：用有 PDI 记录的产品名统一显示（仅展示层）。
-    # 显式索引/回填字段是调用方给出的"同型号统一名"证据，优先于静态目录。
+    # 官方目录产品名：整机/独立设备优先用目录登记的真实产品名，压过同 pid
+    # 回填的泛化名（真机 f731/13da/9ff5 等 PDI 写"色温灯"）。部件与回路共用
+    # 主控 model，跳过，避免把继电器回路标成整台开关。
+    if not is_sub:
+        known = identify_known_device(device)
+        if known is not None:
+            name = _canonical_catalog_name(known)
+            if name and not _is_generic_product_name(name):
+                return name
+
+    # 同 pid 不同协议通道：用有 PDI 记录的具体产品名统一显示（仅展示层）。
+    # 显式索引/回填字段是调用方给出的"同型号统一名"证据，但目录名优先。
     # 两条路径：显式索引（resolve_hubs 注入）或设备字典上已回填的字段
     # （device_inventory 回填，供诊断/导出等单设备调用方共享同一显示名）。
     if product_name_index and raw_model:
         unified = product_name_index.get(raw_model)
-        if unified:
+        if unified and not _is_generic_product_name(unified):
             return unified
     backfilled = str(device.get("product_name_display") or "").strip()
-    if backfilled and backfilled.lower() not in ("none", "null", "notset"):
+    if backfilled and not _is_generic_product_name(backfilled):
         return backfilled
-
-    # 官方目录产品名：无云端 PDI、也无同型号索引时，整机/独立设备用目录
-    # 登记的真实产品名，取代泛化的类别兜底。部件与回路共用主控 model，
-    # 跳过，避免把继电器回路标成整台开关。
-    if not is_sub:
-        known = identify_known_device(device)
-        if known is not None:
-            name = str(known.display_name or "").strip()
-            if name and name.lower() not in ("none", "null", "notset"):
-                return name
 
     appliance = _as_mapping(props.get("appliances"))
     appliance_type = str(appliance.get("type") or "").strip()
