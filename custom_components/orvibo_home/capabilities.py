@@ -22,8 +22,10 @@ PLATFORM_SENSOR = "sensor"
 PLATFORM_BINARY_SENSOR = "binary_sensor"
 PLATFORM_CAMERA = "camera"
 PLATFORM_SWITCH = "switch"
+PLATFORM_EVENT = "event"
 PLATFORM_SELECT = "select"
 PLATFORM_NUMBER = "number"
+PLATFORM_BUTTON = "button"
 
 
 class ControlChannel(str, Enum):
@@ -163,7 +165,9 @@ _CATEGORY_PLATFORMS: Dict[DeviceCategory, FrozenSet[str]] = {
     DeviceCategory.MIXPAD_POWER_BASE: frozenset(),  # 供电底壳仅作容器，不建实体
     DeviceCategory.MIXPAD_GATEWAY: frozenset({PLATFORM_SENSOR}),
     DeviceCategory.MUSIC_HOST: frozenset({PLATFORM_SENSOR}),
-    DeviceCategory.WIRELESS_SCENE_SWITCH: frozenset({PLATFORM_SENSOR}),
+    DeviceCategory.WIRELESS_SCENE_SWITCH: frozenset(
+        {PLATFORM_SENSOR, PLATFORM_EVENT, PLATFORM_BUTTON}
+    ),
     DeviceCategory.OTHER: frozenset({PLATFORM_SENSOR}),
 }
 

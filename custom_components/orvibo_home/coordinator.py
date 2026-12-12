@@ -9,6 +9,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.dispatcher import async_dispatcher_send
 
 from .ssl_client import SSLClient
 from .lan import GatewayManager, LanControlAdapter
@@ -25,6 +26,12 @@ from .state_store import StateSource, StateStore
 from .parsers import get_state_parser
 from .lock_manager import LockEventManager
 from .status_dispatcher import StatusUpdateDispatcher
+from .scene_key_events import (
+    build_local_key_event,
+    debounce_allowed,
+    key_binding_actions,
+    target_onoff_state,
+)
 from .lock_media_manager import LockMediaManager
 from .temp_password_manager import TempPasswordManager
 from .device_inventory import DeviceInventory
@@ -36,6 +43,11 @@ from .const import (
     DEFAULT_KEY,
     CLOUD_RECORD_STALE_SECONDS,
     CLOUD_ONLY_ONLINE_WINDOW_SECONDS,
+    SCENE_KEY_EVENT,
+    SCENE_KEY_SIGNAL,
+    SCENE_MEMBER_CONCURRENCY,
+    SCENE_BATCH_COOLDOWN_SECONDS,
+    KEY_INTENT_TTL_SECONDS,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -90,6 +102,22 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         
         # 调试信息：记录最近收到的原始状态推送（仅内存，日志/诊断均脱敏）
         self._cmd42_log: list[dict] = []
+        # 场景成员批量下发的协调器级并发闸门：多个按键/场景同时触发也共享，
+        # 保证同一时刻在飞的 LAN 控制请求不超过 SCENE_MEMBER_CONCURRENCY。
+        self._scene_concurrency = asyncio.Semaphore(SCENE_MEMBER_CONCURRENCY)
+        # 场景批次冷却起点：上一批结束后到该时刻之前不再开新批，
+        # 避免"零间隔连发两批"把网关请求队列打满（真机 12 台全超时的成因）。
+        self._scene_cooldown_until: float = 0.0
+        # 本地按键代理：同键去抖时间表 + 后台动作任务表（同一键只留一个在跑）。
+        self._local_key_press_times: Dict[tuple, float] = {}
+        self._key_action_tasks: Dict[tuple, asyncio.Task] = {}
+        # 按键动作工厂表 + "最后一击"标记：动作在跑时又按下不丢弃，结束后补跑一次。
+        self._key_action_factories: Dict[tuple, Any] = {}
+        self._key_action_rerun: set[tuple] = set()
+        # 本地按键 toggle 的"已下发意图"：target_id -> (desired_on, 时间戳)。
+        # cmd=42 回填有 0.17~0.7s（个别更久），反馈没到就再按会读到旧状态、
+        # 重发同一条指令；窗口内以最近一次下发意图作为取反基准。
+        self._key_target_intents: Dict[str, tuple[bool, float]] = {}
         self._redaction_salt = secrets.token_bytes(32)
         self._last_update_time: Dict[str, float] = {}  # 设备最后实时推送时间戳
         self.OFFLINE_TIMEOUT = 600  # 实时推送"新鲜"窗口（秒）
@@ -156,6 +184,7 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             ),
             on_lock_message=self._publish_lock_message,
             on_lock_event=self._publish_lock_event,
+            on_scene_key=self._publish_scene_key_event,
             on_updated=lambda: self.hass.add_job(
                 self.async_set_updated_data, self.device_states
             ),
@@ -318,6 +347,30 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             data.get("locked"),
             data.get("door_open"),
             data.get("kind"),
+        )
+
+    def _publish_scene_key_event(
+        self, device_id: str, raw_status: dict, payload: dict
+    ) -> None:
+        """把无线场景开关的一次按键发布到 HA 事件总线与 event 实体。
+
+        两条消费路径：
+        - hass.bus.async_fire(SCENE_KEY_EVENT)：自动化可直接用 event 触发器；
+        - dispatcher 信号：驱动该设备的 EventEntity 产生可回溯的事件状态。
+        载荷由 scene_key_events.extract_scene_key_event 构造，不含凭据。
+        """
+        data = dict(payload)
+        data["device_id"] = device_id
+        self.hass.bus.async_fire(SCENE_KEY_EVENT, data)
+        async_dispatcher_send(
+            self.hass, f"{SCENE_KEY_SIGNAL}_{device_id}", data
+        )
+        _LOGGER.debug(
+            "[场景按键事件] device=%s key=%s type=%s source=%s",
+            fingerprint(device_id, self._redaction_salt),
+            data.get("key_no"),
+            data.get("event_type"),
+            data.get("source"),
         )
 
     def register_lock_camera(self, device_id: str, camera: Any) -> None:
@@ -907,14 +960,28 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             _LOGGER.warning("场景 %s 无成员设备，无法触发", scene_no)
             return False
 
+        # 批间冷却：上一批刚结束就立刻发下一批是网关被打满的直接成因
+        # （真机：第一批 11 台 2.7s 成功，2.7s 后第二批 12 台全部
+        # request_timeout 并连带心跳失败）。这里只挡住"紧接着"的下一批，
+        # 间隔足够长的正常点按完全不受影响。
+        loop = asyncio.get_running_loop()
+        wait = float(getattr(self, "_scene_cooldown_until", 0.0)) - loop.time()
+        if wait > 0:
+            _LOGGER.debug("场景 %s 等待批次冷却 %.2fs", scene_no, wait)
+            await asyncio.sleep(wait)
+
         async def _apply(member_id: str) -> bool:
-            try:
-                if target == "on":
-                    return bool(await self.async_turn_on(member_id))
-                return bool(await self.async_turn_off(member_id))
-            except Exception as err:  # noqa: BLE001 - 单成员失败不影响其它成员
-                _LOGGER.warning("场景成员 %s 下发失败: %s", member_id, err)
-                return False
+            # 并发闸门：一次场景 11~12 台全并发会打满网关请求队列（真机实测
+            # 12 台全部 request_timeout 并连带心跳失败）。限制在飞数量，
+            # 完成一台立即补一台，既保护网关又不改变返回的成功台数语义。
+            async with self._scene_concurrency:
+                try:
+                    if target == "on":
+                        return bool(await self.async_turn_on(member_id))
+                    return bool(await self.async_turn_off(member_id))
+                except Exception as err:  # noqa: BLE001 - 单成员失败不影响其它成员
+                    _LOGGER.warning("场景成员 %s 下发失败: %s", member_id, err)
+                    return False
 
         results = await asyncio.gather(
             *(_apply(m.get("device_id")) for m in members if m.get("device_id")),
@@ -925,7 +992,175 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             "触发场景 %s(%s)：成员 %d 台，成功 %d 台",
             binding.get("bound_scene_name", scene_no), target, len(members), ok,
         )
+        # 本批结束即开始冷却，下一次场景触发会等满窗口再下发
+        self._scene_cooldown_until = loop.time() + SCENE_BATCH_COOLDOWN_SECONDS
         return ok > 0
+
+    async def async_publish_local_key(
+        self, device_id: str, key_no: int, action: str = "press"
+    ) -> dict:
+        """发布一次"本地按键代理"事件（事件总线 + event 实体）。
+
+        物理按键上报协议尚未抓到，HA 侧点按 button 时同样发按键事件，
+        使自动化可以先按键号驱动，而不必等待真机上报格式。
+        """
+        device = self.devices.get(device_id) or {}
+        payload = build_local_key_event(device, key_no, action, "local")
+        self._publish_scene_key_event(device_id, {}, payload)
+        return payload
+
+    def local_key_debounced(self, device_id: str, key_no: int) -> bool:
+        """同键去抖：返回 True 表示窗口内的重复按下应被忽略。
+
+        按钮无反馈时用户容易连点，若每次都排一个后台场景任务会互相叠加
+        （真机日志：16s 内连点 13 次、灯反复全开/全关）。去抖只影响"复现
+        绑定动作"，事件发布仍在 button 侧即时完成。
+        """
+        allowed, times = debounce_allowed(
+            self._local_key_press_times, (device_id, key_no), time.monotonic()
+        )
+        self._local_key_press_times = times
+        if not allowed:
+            _LOGGER.debug("按键 %s 在去抖窗口内重复按下，忽略绑定动作", key_no)
+        return not allowed
+
+    def _spawn_key_task(self, key: tuple, job: Any) -> bool:
+        """同一 (设备, 键/场景) 只保留一个在跑的后台任务；返回是否新建。
+
+        去抖只能挡住短时连点；若上一个动作仍在跑（13 台场景批量实测 3~4.7s），
+        旧实现直接丢弃这次点击——用户连点两下只生效一下，手感就是"不灵敏"。
+        现在改为记一次"最后一击"：当前任务结束后补跑一次，多次连点合并成一次，
+        既不堆积任务也不吞掉用户最后的意图。
+
+        ``job`` 是工厂（无参可调用、返回协程），需要时为补跑再造一个协程。
+        """
+        self._key_action_factories[key] = job
+        existing = self._key_action_tasks.get(key)
+        if existing is not None and not existing.done():
+            self._key_action_rerun.add(key)
+            _LOGGER.debug("按键动作 %s 仍在执行，记为最后一击待补跑", key)
+            return False
+        self._start_key_task(key)
+        return True
+
+    def _start_key_task(self, key: tuple) -> None:
+        """按已登记的工厂真正启动一个后台任务。"""
+        factory = self._key_action_factories.get(key)
+        if factory is None:
+            return
+        coro = factory()
+        if coro is None:
+            return
+        task = self.hass.async_create_task(coro)
+        self._key_action_tasks[key] = task
+        task.add_done_callback(lambda finished: self._on_key_task_done(key, finished))
+
+    def _on_key_task_done(self, key: tuple, finished: asyncio.Task) -> None:
+        if self._key_action_tasks.get(key) is finished:
+            self._key_action_tasks.pop(key, None)
+        if key in self._key_action_rerun:
+            self._key_action_rerun.discard(key)
+            if not getattr(self.hass, "is_stopping", False):
+                _LOGGER.debug("按键动作 %s 结束，补跑最后一次点击", key)
+                self._start_key_task(key)
+                return
+        self._key_action_factories.pop(key, None)
+
+    def schedule_key_bindings(self, device_id: str, key_no: int) -> bool:
+        """把按键绑定动作放到后台执行，让 button 的 async_press 立即返回。"""
+        def _job():
+            async def _run() -> None:
+                try:
+                    await self.async_run_key_bindings(device_id, key_no)
+                except Exception as err:  # noqa: BLE001 - 后台任务不能抛出未捕获异常
+                    _LOGGER.warning("按键 %s 后台绑定动作失败: %s", key_no, err)
+
+            return _run()
+
+        return self._spawn_key_task((device_id, key_no), _job)
+
+    def schedule_scene_trigger(self, device_id: str, scene_no: str) -> bool:
+        """面板情景键同样后台化：批量下发可能耗时数秒，不应卡住按钮 UI。"""
+        def _job():
+            async def _run() -> None:
+                try:
+                    await self.async_trigger_scene(device_id, scene_no)
+                except Exception as err:  # noqa: BLE001
+                    _LOGGER.warning("情景键后台触发失败: %s", err)
+
+            return _run()
+
+        return self._spawn_key_task((device_id, f"scene:{scene_no}"), _job)
+
+    def _effective_onoff_state(self, device_id: str) -> bool | None:
+        """按键 toggle 的目标状态：真实状态优先，本地刚下发且未回填时用意图。
+
+        cmd=42 回填实测 0.17~0.7s（负载高时更久），而按键去抖只有 1s。反馈没到
+        就再按一次会读到旧状态、重发同一条指令，表现为"第二下点了没反应"。
+        这里在 ``KEY_INTENT_TTL_SECONDS`` 窗口内、且最后一次推送早于本地下发时，
+        以"已下发意图"作为取反基准；一旦反馈回填（推送时间晚于下发时间），
+        立刻回落到真实状态，不会长期自我欺骗。
+        """
+        confirmed = target_onoff_state(self.get_device_state(device_id))
+        intent = self._key_target_intents.get(device_id)
+        if intent is None:
+            return confirmed
+        desired, intent_ts = intent
+        if time.time() - intent_ts > KEY_INTENT_TTL_SECONDS:
+            self._key_target_intents.pop(device_id, None)
+            return confirmed
+        last_push = self._last_update_time.get(device_id) or 0.0
+        if last_push >= intent_ts:
+            self._key_target_intents.pop(device_id, None)
+            return confirmed
+        return desired
+
+    async def async_run_key_bindings(self, device_id: str, key_no: int) -> bool:
+        """按 remoteBind 拓扑复现某键的绑定动作，只走已验证下发链路。
+
+        - scene：async_trigger_scene（按 scene.type 批量 on/off）；
+        - toggle：读目标设备明确状态后取反，走 async_turn_on/off；
+        - 未验证的 payload / 缺失目标：只发事件，不下发任何指令。
+        """
+        device = self.devices.get(device_id) or {}
+        actions = key_binding_actions(device, key_no)
+        ok = False
+        for action in actions:
+            kind = action.get("kind")
+            if kind == "scene":
+                result = await self.async_trigger_scene(
+                    device_id, str(action.get("scene_no") or "")
+                )
+                ok = bool(result) or ok
+            elif kind == "toggle":
+                target = str(action.get("target_id") or "")
+                current = self._effective_onoff_state(target)
+                if current is None:
+                    _LOGGER.warning(
+                        "按键 %s 绑定到 %s 的开关状态未知，不下发 toggle",
+                        key_no, fingerprint(target, self._redaction_salt),
+                    )
+                    continue
+                _LOGGER.debug(
+                    "按键 %s 复现绑定动作: target=%s evidence=%s current=%s",
+                    key_no, fingerprint(target, self._redaction_salt),
+                    action.get("evidence"), "on" if current else "off",
+                )
+                result = (
+                    await self.async_turn_off(target)
+                    if current
+                    else await self.async_turn_on(target)
+                )
+                if result:
+                    # 记下意图：反馈没回填前以它为准，避免下一次按下读到旧状态
+                    self._key_target_intents[target] = (not current, time.time())
+                ok = bool(result) or ok
+            else:
+                _LOGGER.debug(
+                    "按键 %s 的绑定动作未验证(%s)，仅发布按键事件",
+                    key_no, action.get("reason"),
+                )
+        return ok
 
     async def async_set_cover_position(self, device_id: str, position: int) -> bool:
         return await self.control.set_cover_position(device_id, position)

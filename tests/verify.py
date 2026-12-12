@@ -533,7 +533,7 @@ check("type132家族", device_family(_ws_dev), FAMILY_SCENE_SWITCH)
 check("type132分组", infer_group(_ws_dev), "scene_switch")
 check("type132显示型号", display_model(_ws_dev), "无线场景开关（电池版）")
 check("type132区域名", family_area_name(FAMILY_SCENE_SWITCH), "无线场景开关")
-check("type132平台", sorted(platforms_for_device(_ws_dev)), ["sensor"])
+check("type132平台", sorted(platforms_for_device(_ws_dev)), ["button", "event", "sensor"])
 check("type132只读", capability_for(_ws_dev).controllable, False)
 check("type132状态只读标记", capability_for(_ws_dev).status_only, True)
 # remoteBind → scene_bindings 注入（纯协议解析）
@@ -1347,6 +1347,7 @@ _dispatcher = _Dispatcher(
     on_lock_transient=lambda *_a: None,
     on_lock_message=lambda *_a: None,
     on_lock_event=lambda *_a: None,
+    on_scene_key=lambda *_a: None,
     on_updated=lambda: None,
     device_label=lambda value: value,
 )
@@ -1536,10 +1537,10 @@ check("二开显示不被动", resolve_model_display({
     "model": "2e13af8e17434961be98f055d68c2166", "properties": {},
 }), "MixSwitch 超级智能开关（二开）")
 
-# 19) V1.0.3 发布检查：命名 / 链接 / 版本 / 署名 / 证书剔除 / 无场景硬编码
+# 19) V1.0.4 发布检查：命名 / 链接 / 版本 / 署名 / 证书剔除 / 无场景硬编码
 _manifest = json.loads((_PKG_DIR / "manifest.json").read_text(encoding="utf-8"))
 check("manifest显示名统一", _manifest["name"], "ORVIBO HOME")
-check("manifest版本统一", _manifest["version"], "1.0.3")
+check("manifest版本统一", _manifest["version"], "1.0.4")
 check("manifest作者统一", _manifest["codeowners"], ["@Breakguitar"])
 check(
     "manifest文档链接统一",
@@ -1639,6 +1640,700 @@ check("面板回路不套整机目录名",
       resolve_model_display({"device_type_raw": 501, "sub_device_type": 1007,
                              "model": "20000007d4", "parent_uid": "tp-hub",
                              "device_id": "tp-c1"}), "智能单色灯")
+
+# 20) 无线场景开关按键事件：event 实体 + HA 事件总线（纯逻辑 + 接线断言）
+from orvibo_home.scene_key_events import (  # noqa: E402
+    SCENE_KEY_EVENT_TYPES,
+    allowed_key_numbers,
+    extract_scene_key_event,
+    is_scene_key_device,
+    normalize_action,
+)
+from orvibo_home.const import SCENE_KEY_EVENT, SCENE_KEY_SIGNAL  # noqa: E402
+
+_sk_dev = {
+    "device_id": "w-scene-1",
+    "device_type_raw": 132,
+    "sub_device_type": -2,
+    "scene_bindings": [
+        {"key_no": 1, "bound_target_kind": "device"},
+        {"key_no": 6, "bound_target_kind": "scene", "bound_scene_name": "全开"},
+    ],
+}
+
+
+def _src(name: str) -> str:
+    return (_PKG_DIR / name).read_text(encoding="utf-8")
+
+
+check("按键事件类型集合", list(SCENE_KEY_EVENT_TYPES),
+      ["press", "single_press", "double_press", "long_press"])
+check("按键设备判定", is_scene_key_device(_sk_dev), True)
+check("普通灯不是按键设备", is_scene_key_device({"device_type_raw": 38}), False)
+check("按键编号白名单", sorted(allowed_key_numbers(_sk_dev)), [1, 2, 3, 4, 5, 6])
+# 覆盖 cmd42 状态管线实际保留的各层字段
+_e1 = extract_scene_key_event(
+    _sk_dev, {"cmd": 42, "event": {"keyNo": 3, "action": "click"}}, "lan"
+)
+check("event层识别按键", (_e1 or {}).get("key_no"), 3)
+check("单击动作映射", (_e1 or {}).get("event_type"), "single_press")
+check("事件来源透传", (_e1 or {}).get("source"), "lan")
+_e2 = extract_scene_key_event(
+    _sk_dev,
+    {"cmd": 42, "raw_data": {"cmd": 42, "data": {"keyNo": 2, "pressType": "double"}}},
+)
+check("raw_data嵌套层识别", (_e2 or {}).get("key_no"), 2)
+check("双击动作映射", (_e2 or {}).get("event_type"), "double_press")
+_e3 = extract_scene_key_event(_sk_dev, {"cmd": 42, "keyNo": 6, "action": "long"})
+check("长按动作映射", (_e3 or {}).get("event_type"), "long_press")
+check("按键绑定摘要附带", (_e3 or {}).get("bound_scene_name"), "全开")
+# 负向：没有显式编号绝不猜协议
+check("无显式keyNo不猜",
+      extract_scene_key_event(_sk_dev, {"cmd": 42, "value3": 1, "value4": 66}), None)
+check("越界keyNo不猜",
+      extract_scene_key_event(_sk_dev, {"cmd": 42, "keyNo": 99}), None)
+check("普通设备不产生按键事件",
+      extract_scene_key_event({"device_type_raw": 38, "device_id": "x"},
+                              {"cmd": 42, "keyNo": 1}), None)
+check("未知动作回落press", normalize_action("something_new"), "press")
+# 接线断言（HA 平台层不 import，按源码文本核对）
+check("event平台文件存在", (_PKG_DIR / "event.py").exists(), True)
+check("event平台实体类", "class OrviboSceneKeyEventEntity" in _src("event.py"), True)
+check("event平台声明类型", "SCENE_KEY_EVENT_TYPES" in _src("event.py"), True)
+check("event平台订阅信号", "async_dispatcher_connect" in _src("event.py"), True)
+check("event平台触发事件", "_trigger_event(" in _src("event.py"), True)
+check("event平台不落真实设备ID", '"device_id"' in _src("event.py"), True)
+check("PLATFORMS含event", '"event"' in _src("__init__.py"), True)
+check("132派生event平台", "event" in platforms_for_device(_sk_dev), True)
+check("只读能力不变", capability_for(_sk_dev).controllable, False)
+check("分发器识别按键", "extract_scene_key_event" in _src("status_dispatcher.py"), True)
+check("分发器注入回调", "on_scene_key=self._publish_scene_key_event" in _src("coordinator.py"), True)
+check("coordinator发事件总线", "SCENE_KEY_EVENT" in _src("coordinator.py"), True)
+check("coordinator发dispatcher信号", "async_dispatcher_send" in _src("coordinator.py"), True)
+check("诊断保留样本池", "scene_key_packets" in _src("diagnostics.py"), True)
+check("诊断标注识别结果", "recognized_as_key_event" in _src("diagnostics.py"), True)
+check("事件总线常量", SCENE_KEY_EVENT, "orvibo_home_scene_key_event")
+check("信号常量", SCENE_KEY_SIGNAL, "orvibo_home_scene_key_signal")
+
+# 21) remoteBind 拓扑：诊断导出 + 6 个本地按键代理
+from orvibo_home.scene_key_events import (  # noqa: E402
+    build_local_key_event,
+    is_toggle_binding,
+    key_binding_actions,
+    local_key_buttons,
+    target_onoff_state,
+)
+from orvibo_home.capabilities import PLATFORM_BUTTON  # noqa: E402
+
+_lk_dev = {
+    "device_id": "w-local-1",
+    "device_type_raw": 132,
+    "sub_device_type": -2,
+    "scene_bindings": [
+        {"key_no": 1, "bound_target_kind": "device", "bound_device_id": "lamp-A",
+         "action_name": "开/关", "payload": '{"server":"onoff","name":"toggle"}'},
+        # 同一键重复绑定：执行时按 (kind, target) 去重，避免两次 toggle 抵消
+        {"key_no": 1, "bound_target_kind": "device", "bound_device_id": "lamp-A",
+         "action_name": "开/关", "payload": '{"server":"onoff","name":"toggle"}'},
+        {"key_no": 2, "bound_target_kind": "device", "bound_device_id": "lamp-B",
+         "payload": '{"server":"unknown","name":"x"}'},
+        {"key_no": 6, "bound_target_kind": "scene", "bound_device_id": "sc-on",
+         "bound_scene_name": "全开", "scene_target_state": "on"},
+    ],
+}
+_lk_keys = local_key_buttons(_lk_dev)
+check("按键代理数量=6", len(_lk_keys), 6)
+check("按键代理编号", [k["key_no"] for k in _lk_keys], [1, 2, 3, 4, 5, 6])
+check("未登记键无绑定", _lk_keys[2]["bindings"], ())
+check("按键1绑定数", len(_lk_keys[0]["bindings"]), 2)
+check("按键6场景名", _lk_keys[5]["scene_names"], ["全开"])
+check("普通灯不生成按键代理", local_key_buttons({"device_type_raw": 38}), ())
+check("toggle载荷识别", is_toggle_binding(_lk_dev["scene_bindings"][0]), True)
+check("未知载荷不识别", is_toggle_binding(_lk_dev["scene_bindings"][2]), False)
+check("无载荷不识别", is_toggle_binding({}), False)
+_lk_acts1 = key_binding_actions(_lk_dev, 1)
+check("键1动作去重后=1", len(_lk_acts1), 1)
+check("键1动作=toggle", _lk_acts1[0]["kind"], "toggle")
+check("键2未知载荷只发事件", key_binding_actions(_lk_dev, 2)[0]["kind"], "unsupported")
+check("键6动作=scene", key_binding_actions(_lk_dev, 6)[0]["kind"], "scene")
+check("未登记键无动作", key_binding_actions(_lk_dev, 3), ())
+check("普通设备无动作", key_binding_actions({"device_type_raw": 38}, 1), ())
+_lk_ev = build_local_key_event(_lk_dev, 6, "press", "local")
+check("本地事件来源", _lk_ev["source"], "local")
+check("本地事件键号", _lk_ev["key_no"], 6)
+check("本地事件类型", _lk_ev["event_type"], "press")
+check("本地事件绑定摘要", _lk_ev["bound_scene_name"], "全开")
+check("未知动作回落press", build_local_key_event(_lk_dev, 1, "x")["event_type"], "press")
+check("状态bool开", target_onoff_state({"state": True}), True)
+check("状态properties", target_onoff_state({"properties": {"onoff": {"status": "off"}}}), False)
+check("状态未知不下发", target_onoff_state({"value1": 0}), None)
+
+# 23) A 方案：action_name=开/关 作为 toggle 第二证据，排除「全开」等方向性动作
+from orvibo_home.scene_key_events import binding_toggle_evidence  # noqa: E402
+
+check("pluseData证据", binding_toggle_evidence(
+    {"payload": '{"server":"onoff","name":"toggle"}'}), "pluseData")
+check("开/关空载荷证据", binding_toggle_evidence(
+    {"action_name": "开/关", "payload": ""}), "action_name")
+check("开/关未知载荷证据", binding_toggle_evidence(
+    {"action_name": "开/关", "payload": '{"x": 1}'}), "action_name")
+check("非法载荷无证据", binding_toggle_evidence({"payload": "not-json"}), None)
+check("全开不识别", is_toggle_binding({"action_name": "全开", "payload": ""}), False)
+check("全关不识别", is_toggle_binding({"action_name": "全关", "payload": ""}), False)
+check("无绑定不识别", is_toggle_binding({}), False)
+_a_dev = {
+    "device_id": "w-a", "device_type_raw": 132, "sub_device_type": -2,
+    "scene_bindings": [
+        {"key_no": 1, "bound_target_kind": "device", "bound_device_id": "lamp-A",
+         "action_name": "开/关", "payload": ""},
+        {"key_no": 2, "bound_target_kind": "device", "bound_device_id": "lamp-B",
+         "action_name": "开/关"},
+        {"key_no": 3, "bound_target_kind": "device", "bound_device_id": "curtain",
+         "action_name": "全开", "payload": ""},
+        {"key_no": 4, "bound_target_kind": "device", "bound_device_id": "lamp-C",
+         "action_name": "开/关", "payload": '{"server":"onoff","name":"toggle"}'},
+        {"key_no": 5, "bound_target_kind": "scene", "bound_device_id": "sc-on",
+         "bound_scene_name": "全开"},
+    ],
+}
+check("A方案键1=toggle", key_binding_actions(_a_dev, 1)[0]["kind"], "toggle")
+check("A方案键1证据", key_binding_actions(_a_dev, 1)[0]["evidence"], "action_name")
+check("A方案键2=toggle", key_binding_actions(_a_dev, 2)[0]["kind"], "toggle")
+check("A方案键3全开仍跳过", key_binding_actions(_a_dev, 3)[0]["kind"], "unsupported")
+check("A方案键4证据", key_binding_actions(_a_dev, 4)[0]["evidence"], "pluseData")
+check("A方案键5场景不变", key_binding_actions(_a_dev, 5)[0]["kind"], "scene")
+check("132声明button平台", "button" in platforms_for_device(_lk_dev), True)
+check("button平台常量", PLATFORM_BUTTON, "button")
+check("button.py按键代理类", "class OrviboLocalKeyButton" in _src("button.py"), True)
+check("button.py按remoteBind生成", "local_key_buttons(device)" in _src("button.py"), True)
+check("button.py无线开关跳过情景键", "if is_scene_key_device(device):" in _src("button.py"), True)
+check("按键代理发布事件", "async_publish_local_key" in _src("button.py"), True)
+check("按键代理复现绑定", "schedule_key_bindings(" in _src("button.py"), True)
+check("coordinator发布本地事件", "async def async_publish_local_key" in _src("coordinator.py"), True)
+check("coordinator复现绑定", "async def async_run_key_bindings" in _src("coordinator.py"), True)
+check("coordinator读目标状态", "target_onoff_state" in _src("coordinator.py"), True)
+check("诊断导出scene_bindings", '"scene_bindings": _binding_rows_for_device' in _src("diagnostics.py"), True)
+check("诊断汇总按键拓扑", '"scene_key_bindings"' in _src("diagnostics.py"), True)
+check("诊断样本池设备号脱敏", "fingerprint(matched, salt)" in _src("diagnostics.py"), True)
+check("诊断区分关联帧", 'matched_via == "bound_target"' in _src("diagnostics.py"), True)
+check("诊断不用共用uid做别名", "device_aliases" in _src("diagnostics.py"), True)
+check("设备诊断绑定脱敏", "_binding_rows_for_device(" in _src("diagnostics.py"), True)
+
+# 诊断模块依赖 homeassistant 运行时：轻量打桩后复算样本池归属与脱敏
+_ha = types.ModuleType("homeassistant")
+sys.modules.setdefault("homeassistant", _ha)
+for _name, _attrs in (
+    ("config_entries", ("ConfigEntry",)),
+    ("core", ("HomeAssistant",)),
+    ("helpers", ()),
+    ("helpers.device_registry", ("DeviceEntry",)),
+):
+    _m = types.ModuleType("homeassistant." + _name)
+    for _attr in _attrs:
+        setattr(_m, _attr, object)
+    sys.modules.setdefault("homeassistant." + _name, _m)
+import orvibo_home.diagnostics as _diag  # noqa: E402
+
+_dc = types.SimpleNamespace(
+    devices={"w-local-1": _lk_dev, "lamp-A": {}, "lamp-B": {}},
+    device_states={},
+    _cmd42_log=[
+        {"ts": 1.0, "device_id": "unrelated",
+         "raw": {"cmd": 42, "deviceId": "unrelated", "uid": "shared-uid"}},
+        {"ts": 2.0, "device_id": "lamp-A",
+         "raw": {"cmd": 42, "deviceId": "lamp-A", "uid": "shared-uid"}},
+        {"ts": 3.0, "device_id": "w-local-1",
+         "raw": {"cmd": 42, "keyNo": 6, "action": "click", "deviceId": "w-local-1"}},
+    ],
+)
+_dpk, _devts = _diag._scene_key_diagnostics(_dc, b"salt", 10.0)
+check("样本池排除共用uid无关帧", len(_dpk), 2)
+check("样本池区分关联帧", [p["matched_via"] for p in _dpk], ["bound_target", "device"])
+check("样本池关联帧带键号", _dpk[0]["related_key_no"], 1)
+check("样本池键号列表", _dpk[0]["related_key_nos"], [1])
+check("样本池归属明细", len(_dpk[0]["related_bindings"]), 1)
+check("样本池设备号指纹化", _dpk[0]["device_id"].startswith("<id:"), True)
+check("样本池识别按键", _dpk[1]["recognized_as_key_event"], True)
+check("已识别事件数", len(_devts), 1)
+check("事件设备号指纹化", _devts[0]["device_id"].startswith("<id:"), True)
+_dbr = _diag._binding_rows_for_device(_lk_dev, b"salt")
+check("绑定拓扑条数", len(_dbr), 4)
+check("绑定目标指纹化", _dbr[0]["bound_device_id"].startswith("<id:"), True)
+check("绑定拓扑汇总键", list(_diag._scene_key_binding_summary(_dc, b"salt")),
+      [_diag.fingerprint("w-local-1", b"salt")])
+
+# ③：同一盏灯既被键1直接绑、又同属全开/全关场景时，归属必须是键列表
+_multi_dev = {
+    "device_id": "w-multi", "device_type_raw": 132, "sub_device_type": -2,
+    "scene_bindings": [
+        {"key_no": 1, "bound_target_kind": "device", "bound_device_id": "lamp-A"},
+        {"key_no": 5, "bound_target_kind": "scene", "bound_device_id": "sc-off",
+         "bound_scene_name": "全关",
+         "scene_members": [{"device_id": "lamp-A"}]},
+        {"key_no": 6, "bound_target_kind": "scene", "bound_device_id": "sc-on",
+         "bound_scene_name": "全开",
+         "scene_members": [{"device_id": "lamp-A"}]},
+    ],
+}
+_dc_multi = types.SimpleNamespace(
+    devices={"w-multi": _multi_dev},
+    device_states={},
+    _cmd42_log=[
+        {"ts": 3.0, "device_id": "lamp-A", "raw": {"cmd": 42, "deviceId": "lamp-A"}},
+    ],
+)
+_pm, _ = _diag._scene_key_diagnostics(_dc_multi, b"salt", 10.0)
+check("同灯多绑定归到键列表", _pm[0]["related_key_nos"], [1, 5, 6])
+check("关联帧保留首键兼容", _pm[0]["related_key_no"], 1)
+check("关联归属明细条数", len(_pm[0]["related_bindings"]), 3)
+
+# ---- 第22组：场景并发限流 + 按钮后台化/同键去抖（按钮灵敏度修复）----
+import ast  # noqa: E402
+import asyncio  # noqa: E402
+from typing import Generic, TypeVar  # noqa: E402
+
+from orvibo_home.const import (  # noqa: E402
+    SCENE_MEMBER_CONCURRENCY,
+    SCENE_BATCH_COOLDOWN_SECONDS,
+    LAN_CONTROL_TIMEOUT,
+    LOCAL_KEY_DEBOUNCE_SECONDS,
+    KEY_INTENT_TTL_SECONDS,
+    SSL_DOWNLINK_PROBE_TIMEOUT,
+)
+from orvibo_home.scene_key_events import debounce_allowed  # noqa: E402
+
+check("场景并发上限", SCENE_MEMBER_CONCURRENCY, 4)
+check("场景批次冷却窗口", SCENE_BATCH_COOLDOWN_SECONDS, 1.0)
+check("LAN控制超时收敛", LAN_CONTROL_TIMEOUT, 4.5)
+check("按键去抖窗口", LOCAL_KEY_DEBOUNCE_SECONDS, 1.0)
+check("按键意图有效期", KEY_INTENT_TTL_SECONDS, 10.0)
+check("下行探活超时", SSL_DOWNLINK_PROBE_TIMEOUT, 5.0)
+check("去抖首次允许", debounce_allowed({}, "k", 10.0)[0], True)
+check("去抖窗口内忽略", debounce_allowed({"k": 10.0}, "k", 10.5)[0], False)
+check("去抖忽略不延后窗口", debounce_allowed({"k": 10.0}, "k", 10.5)[1], {"k": 10.0})
+check("去抖窗口外允许", debounce_allowed({"k": 10.0}, "k", 11.0)[0], True)
+check("去抖窗口外刷新时间", debounce_allowed({"k": 10.0}, "k", 11.0)[1], {"k": 11.0})
+check("去抖按键间独立", debounce_allowed({"a": 10.0}, "b", 10.1)[0], True)
+check("去抖时钟回拨不误拦", debounce_allowed({"k": 10.0}, "k", 9.0)[0], True)
+check("去抖边界恰好等于窗口", debounce_allowed({"k": 10.0}, "k", 11.0)[0], True)
+check("去抖默认窗口取常量", debounce_allowed({"k": 0.0}, "k", 0.9, 1.0)[0], False)
+
+check("协调器级并发闸门",
+      "self._scene_concurrency = asyncio.Semaphore(SCENE_MEMBER_CONCURRENCY)" in _src("coordinator.py"), True)
+check("场景成员受并发闸门约束",
+      "async with self._scene_concurrency:" in _src("coordinator.py"), True)
+check("LAN适配器导入超时常量",
+      "from ..const import LAN_CONTROL_TIMEOUT" in _src("lan/control_adapter.py"), True)
+check("LAN超时使用常量", "timeout=LAN_CONTROL_TIMEOUT" in _src("lan/control_adapter.py"), True)
+check("coordinator导入闸门常量", "SCENE_MEMBER_CONCURRENCY," in _src("coordinator.py"), True)
+check("coordinator导入冷却常量", "SCENE_BATCH_COOLDOWN_SECONDS," in _src("coordinator.py"), True)
+check("冷却起点初始化", "self._scene_cooldown_until: float = 0.0" in _src("coordinator.py"), True)
+check("批次结束写入冷却",
+      "_scene_cooldown_until = loop.time() + SCENE_BATCH_COOLDOWN_SECONDS" in _src("coordinator.py"), True)
+check("触发前等待冷却", "getattr(self, \"_scene_cooldown_until\", 0.0)" in _src("coordinator.py"), True)
+check("coordinator去抖方法", "def local_key_debounced" in _src("coordinator.py"), True)
+check("coordinator使用去抖纯函数", "debounce_allowed(" in _src("coordinator.py"), True)
+check("coordinator后台调度按键", "def schedule_key_bindings" in _src("coordinator.py"), True)
+check("coordinator后台调度情景键", "def schedule_scene_trigger" in _src("coordinator.py"), True)
+check("同键任务表初始化", "self._key_action_tasks: Dict[tuple, asyncio.Task] = {}" in _src("coordinator.py"), True)
+check("同键在跑不重复排队", "existing is not None and not existing.done()" in _src("coordinator.py"), True)
+check("后台任务完成回调清理",
+      "task.add_done_callback(lambda finished: self._on_key_task_done(key, finished))" in _src("coordinator.py"),
+      True)
+check("连点记最后一击", "self._key_action_rerun.add(key)" in _src("coordinator.py"), True)
+check("结束后补跑最后一击", "self._start_key_task(key)" in _src("coordinator.py"), True)
+check("toggle用意图状态",
+      "current = self._effective_onoff_state(target)" in _src("coordinator.py"), True)
+check("按键代理去抖调用", "local_key_debounced(" in _src("button.py"), True)
+check("按键代理后台调度", "schedule_key_bindings(" in _src("button.py"), True)
+check("情景键后台调度", "schedule_scene_trigger(" in _src("button.py"), True)
+check("按钮不再await绑定动作",
+      "await self.coordinator.async_run_key_bindings" in _src("button.py"), False)
+check("按钮不再await场景触发",
+      "await self.coordinator.async_trigger_scene" in _src("button.py"), False)
+
+# 结构性检查：两个 async_press 只允许 await 即时事件发布，不允许 await 长动作
+_btn_tree = ast.parse(_src("button.py"))
+_press_awaits: list[str] = []
+for _node in ast.walk(_btn_tree):
+    if isinstance(_node, ast.AsyncFunctionDef) and _node.name == "async_press":
+        for _sub in ast.walk(_node):
+            if isinstance(_sub, ast.Await) and isinstance(_sub.value, ast.Call):
+                _fn = _sub.value.func
+                if isinstance(_fn, ast.Attribute):
+                    _press_awaits.append(_fn.attr)
+check("async_press仅await即时发布", sorted(_press_awaits), ["async_publish_local_key"])
+
+# 打桩 HA/加密依赖后真实调用协调器方法，复算并发峰值与后台调度
+class _DUC(Generic[TypeVar("T")]):
+    pass
+
+
+for _name, _attrs in (
+    ("exceptions", ("ConfigEntryAuthFailed",)),
+    ("helpers.aiohttp_client", ("async_get_clientsession",)),
+    ("helpers.dispatcher", ("async_dispatcher_send",)),
+    ("helpers.entity_platform", ("AddEntitiesCallback",)),
+    ("components", ()),
+    ("components.button", ("ButtonEntity",)),
+):
+    _m = types.ModuleType("homeassistant." + _name)
+    for _attr in _attrs:
+        setattr(_m, _attr, type(_attr, (object,), {}) if _attr[0].isupper() else (lambda *a, **k: None))
+    sys.modules.setdefault("homeassistant." + _name, _m)
+_m = types.ModuleType("homeassistant.helpers.update_coordinator")
+_m.DataUpdateCoordinator = _DUC
+_m.UpdateFailed = Exception
+_m.CoordinatorEntity = type("CoordinatorEntity", (object,), {})
+sys.modules["homeassistant.helpers.update_coordinator"] = _m
+
+
+class _CryptoStub:
+    class Mode:
+        pass
+
+    class Cipher:
+        pass
+
+    AES = CBC = PKCS7 = None
+
+
+for _name in (
+    "cryptography", "cryptography.hazmat", "cryptography.hazmat.backends",
+    "cryptography.hazmat.primitives", "cryptography.hazmat.primitives.ciphers",
+    "aiohttp", "aiohttp.client",
+):
+    sys.modules.setdefault(_name, types.ModuleType(_name))
+sys.modules["cryptography.hazmat.backends"].default_backend = lambda: None
+sys.modules["cryptography.hazmat.primitives"].padding = _CryptoStub()
+_ciphers = sys.modules["cryptography.hazmat.primitives.ciphers"]
+_ciphers.Cipher = _CryptoStub.Cipher
+_ciphers.algorithms = _CryptoStub()
+_ciphers.modes = _CryptoStub()
+sys.modules["aiohttp"].ClientSession = object
+
+import orvibo_home.coordinator as _coord_mod  # noqa: E402
+import orvibo_home.ssl_client as _ssl_mod  # noqa: E402
+
+_Coord = _coord_mod.OrviboMeshCoordinator
+_SSLClient = _ssl_mod.SSLClient
+
+
+def _mk_probe_client(reply: bool, with_key: bool = True):
+    """构造一个只带探活所需字段的 SSLClient（绕过 __init__ 的 HA 依赖）。"""
+    client = object.__new__(_SSLClient)
+    client.session_key = b"k" * 16 if with_key else None
+    client.downlink_probe_timeout = 0.2
+    client._heartbeat_pending = None
+    sent: list[dict] = []
+
+    async def _send(data, key):
+        sent.append(data)
+
+        async def _reply():
+            for _ in range(100):
+                await asyncio.sleep(0.005)
+                fut = client._heartbeat_pending
+                if fut is not None and not fut.done():
+                    if reply:
+                        fut.set_result(True)
+                    return
+
+        asyncio.get_running_loop().create_task(_reply())
+        return True
+
+    client._send_packet = _send
+    return client, sent
+
+
+async def _probe_downlink_cases():
+    ok_client, ok_sent = _mk_probe_client(True)
+    ok_result = await ok_client._probe_downlink()
+    ok_pending = ok_client._heartbeat_pending
+
+    dead_client, _ = _mk_probe_client(False)
+    dead_result = await dead_client._probe_downlink()
+
+    nokey_client, nokey_sent = _mk_probe_client(True, with_key=False)
+    nokey_result = await nokey_client._probe_downlink()
+    return ok_result, ok_pending, dead_result, nokey_result, ok_sent, nokey_sent
+
+
+_ok_probe, _ok_pending, _dead_probe, _nokey_probe, _ok_sent, _nokey_sent = asyncio.run(
+    _probe_downlink_cases()
+)
+check("探活有回包返回True", _ok_probe, True)
+check("探活后清理在途回包", _ok_pending, None)
+check("探活发的是心跳包", _ok_sent[0]["cmd"], 32)
+check("无回包探活失败", _dead_probe, False)
+check("无session_key不探活", _nokey_probe, False)
+check("无session_key不发包", _nokey_sent, [])
+
+
+async def _probe_scene_concurrency():
+    active = 0
+    peak = 0
+    done: list[str] = []
+    sem = asyncio.Semaphore(SCENE_MEMBER_CONCURRENCY)
+
+    async def _turn(member_id):
+        # 限流由 async_trigger_scene 内部的 self._scene_concurrency 承担；
+        # 这里只记录"在飞"的下发数量，不能再获取同一个信号量（会嵌套死锁）。
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.001)
+        active -= 1
+        done.append(member_id)
+        return True
+
+    fake = types.SimpleNamespace(
+        devices={"panel": {"scene_bindings": [{
+            "bound_device_id": "sc-on",
+            "bound_scene_name": "全开",
+            "scene_target_state": "on",
+            "scene_members": [{"device_id": f"m{i}"} for i in range(12)],
+        }]}},
+        _scene_concurrency=sem,
+        async_turn_on=_turn,
+        async_turn_off=_turn,
+    )
+    ok = await _Coord.async_trigger_scene(fake, "panel", "sc-on")
+    return ok, peak, len(done)
+
+
+_ok, _peak, _done_n = asyncio.run(_probe_scene_concurrency())
+check("场景12台全部执行", _done_n, 12)
+check("场景触发返回成功", _ok, True)
+check("峰值并发不超过上限", _peak <= SCENE_MEMBER_CONCURRENCY, True)
+check("并发闸门确实生效", _peak > 1, True)
+
+
+async def _probe_scene_cooldown():
+    """真实调用两次场景触发：第一批不等冷却，紧接着的第二批必须等满窗口。"""
+    sem = asyncio.Semaphore(SCENE_MEMBER_CONCURRENCY)
+
+    async def _turn(member_id):
+        return True
+
+    fake = types.SimpleNamespace(
+        devices={"panel": {"scene_bindings": [{
+            "bound_device_id": "sc-on",
+            "bound_scene_name": "全开",
+            "scene_target_state": "on",
+            "scene_members": [{"device_id": f"m{i}"} for i in range(3)],
+        }]}},
+        _scene_concurrency=sem,
+        async_turn_on=_turn,
+        async_turn_off=_turn,
+    )
+    old = _coord_mod.SCENE_BATCH_COOLDOWN_SECONDS
+    # 缩短到 0.2s 让验证快跑；生产值由常量断言单独覆盖
+    _coord_mod.SCENE_BATCH_COOLDOWN_SECONDS = 0.2
+    try:
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        ok1 = await _Coord.async_trigger_scene(fake, "panel", "sc-on")
+        t1 = loop.time()
+        ok2 = await _Coord.async_trigger_scene(fake, "panel", "sc-on")
+        t2 = loop.time()
+    finally:
+        _coord_mod.SCENE_BATCH_COOLDOWN_SECONDS = old
+    return ok1, ok2, t1 - t0, t2 - t1
+
+
+_c1, _c2, _first_gap, _second_gap = asyncio.run(_probe_scene_cooldown())
+check("冷却探针首批成功", (_c1, _c2), (True, True))
+check("首批不受冷却影响", _first_gap < 0.15, True)
+check("紧接的第二批等满冷却", _second_gap >= 0.19, True)
+
+
+async def _probe_background():
+    class _Hass:
+        def async_create_task(self, coro):
+            return asyncio.create_task(coro)
+
+    ran: list[str] = []
+
+    async def _bindings(device_id, key_no):
+        await asyncio.sleep(0.01)
+        ran.append(f"key:{key_no}")
+        return True
+
+    fake = types.SimpleNamespace(
+        hass=_Hass(),
+        _key_action_tasks={},
+        _key_action_factories={},
+        _key_action_rerun=set(),
+        _local_key_press_times={},
+        async_run_key_bindings=_bindings,
+    )
+    # 未绑定方法调用：把私有调度器显式绑回同一个 fake
+    fake._spawn_key_task = lambda key, job: _Coord._spawn_key_task(fake, key, job)
+    fake._start_key_task = lambda key: _Coord._start_key_task(fake, key)
+    fake._on_key_task_done = lambda key, task: _Coord._on_key_task_done(fake, key, task)
+    debounce_first = _Coord.local_key_debounced(fake, "d", 6)
+    debounce_second = _Coord.local_key_debounced(fake, "d", 6)
+    first = _Coord.schedule_key_bindings(fake, "d", 6)
+    duplicate = _Coord.schedule_key_bindings(fake, "d", 6)
+    other_key = _Coord.schedule_key_bindings(fake, "d", 5)
+    await asyncio.sleep(0.12)
+    return debounce_first, debounce_second, first, duplicate, other_key, ran, fake._key_action_tasks
+
+
+_d1, _d2, _s1, _s2, _s3, _ran, _tasks = asyncio.run(_probe_background())
+check("首次按下去抖不拦", _d1, False)
+check("立即重复按下被去抖", _d2, True)
+check("首次后台调度成功", _s1, True)
+check("同键在跑时不新建任务", _s2, False)
+check("不同键可并行调度", _s3, True)
+check("后台动作确实执行", sorted(set(_ran)), ["key:5", "key:6"])
+check("连点补跑最后一击", _ran.count("key:6"), 2)
+check("任务完成后清理任务表", len(_tasks), 0)
+
+# A 方案端到端：打桩后真实调用协调器 async_run_key_bindings
+async def _probe_binding_actions():
+    calls: list[tuple] = []
+
+    async def _turn_on(target):
+        calls.append(("on", target))
+        return True
+
+    async def _turn_off(target):
+        calls.append(("off", target))
+        return True
+
+    async def _scene(device_id, scene_no):
+        calls.append(("scene", scene_no))
+        return True
+
+    states = {
+        "lamp-A": {"state": True},
+        "lamp-B": {"state": False},
+        "curtain": {"state": True},
+    }
+    device = {
+        "device_id": "w-a", "device_type_raw": 132, "sub_device_type": -2,
+        "scene_bindings": _a_dev["scene_bindings"],
+    }
+    fake = types.SimpleNamespace(
+        devices={"w-a": device},
+        get_device_state=lambda target: states.get(target),
+        async_turn_on=_turn_on,
+        async_turn_off=_turn_off,
+        async_trigger_scene=_scene,
+        _redaction_salt=b"salt",
+        _key_target_intents={},
+        _last_update_time={},
+    )
+    fake._effective_onoff_state = lambda target: _Coord._effective_onoff_state(fake, target)
+    results = {
+        key_no: await _Coord.async_run_key_bindings(fake, "w-a", key_no)
+        for key_no in range(1, 6)
+    }
+    return calls, results, dict(fake._key_target_intents)
+
+
+_a_calls, _a_results, _a_intents = asyncio.run(_probe_binding_actions())
+check("A方案实际下发序列", _a_calls,
+      [("off", "lamp-A"), ("on", "lamp-B"), ("scene", "sc-on")])
+check("A方案键1返回成功", _a_results[1], True)
+check("A方案键2返回成功", _a_results[2], True)
+check("A方案键3全开不下发", _a_results[3], False)
+check("A方案键5场景成功", _a_results[5], True)
+check("A方案共3次下发", len(_a_calls), 3)
+check("下发后记录意图", {k: v[0] for k, v in _a_intents.items()},
+      {"lamp-A": False, "lamp-B": True})
+
+# P3：toggle 取反以"已下发意图"为准（反馈未回填时）
+import time  # noqa: E402
+
+
+async def _probe_key_intent():
+    now = time.time()
+    states = {
+        "off": {"state": False},
+        "on": {"state": True},
+        "unknown": {"state": None},
+    }
+
+    def _mk(intents, pushes):
+        holder = types.SimpleNamespace(
+            get_device_state=lambda d: states.get(d),
+            _key_target_intents=dict(intents),
+            _last_update_time=dict(pushes),
+        )
+        holder._effective_onoff_state = (
+            lambda target: _Coord._effective_onoff_state(holder, target)
+        )
+        return holder
+
+    no_intent = _mk({}, {})._effective_onoff_state("off")
+    fresh = _mk({"off": (True, now)}, {})._effective_onoff_state("off")
+    newer_push = _mk({"off": (True, now - 2)}, {"off": now})._effective_onoff_state("off")
+    expired = _mk({"off": (True, now - KEY_INTENT_TTL_SECONDS - 1)}, {})._effective_onoff_state("off")
+    unknown_fresh = _mk({"unknown": (True, now)}, {})._effective_onoff_state("unknown")
+    unknown_none = _mk({}, {})._effective_onoff_state("unknown")
+    fake_expired = _mk({"off": (True, now - KEY_INTENT_TTL_SECONDS - 1)}, {})
+    fake_expired._effective_onoff_state("off")
+    fake_pushed = _mk({"off": (True, now - 2)}, {"off": now})
+    fake_pushed._effective_onoff_state("off")
+    return (
+        no_intent, fresh, newer_push, expired, unknown_fresh, unknown_none,
+        dict(fake_expired._key_target_intents), dict(fake_pushed._key_target_intents),
+    )
+
+
+(_i_none, _i_fresh, _i_push, _i_exp, _i_unknown_fresh, _i_unknown_none,
+ _i_exp_cache, _i_push_cache) = asyncio.run(_probe_key_intent())
+check("无意图时用真实状态", _i_none, False)
+check("意图新鲜时按意图取反", _i_fresh, True)
+check("反馈已回填则回落到真实状态", _i_push, False)
+check("意图过期后回落到真实状态", _i_exp, False)
+check("状态未知但有新鲜意图可用", _i_unknown_fresh, True)
+check("状态未知且无意图返回None", _i_unknown_none, None)
+check("过期意图被清理", _i_exp_cache, {})
+check("回填后意图被清理", _i_push_cache, {})
+
+# P1：登录后下行探活接线
+check("SSL 客户端探活方法", "async def _probe_downlink" in _src("ssl_client.py"), True)
+check("登录成功后先探活",
+      "if await self._probe_downlink():" in _src("ssl_client.py"), True)
+check("探活失败断开重连",
+      "raise ConnectionError(\"downlink probe failed\")" in _src("ssl_client.py"), True)
+check("探活失败上限避免死循环",
+      "self.DOWNLINK_PROBE_MAX_MISSES = 1" in _src("ssl_client.py"), True)
+check("探活使用心跳包",
+      "HomemateJsonData.ssl_heartbeat()" in _src("ssl_client.py"), True)
+check("探活超时取常量",
+      "self.downlink_probe_timeout: float = SSL_DOWNLINK_PROBE_TIMEOUT" in _src("ssl_client.py"), True)
+check("心跳单次失败只告警",
+      "心跳异常（第 %d/%d 次，达阈值将重连）" in _src("ssl_client.py"), True)
+check("const 导出探活超时", "SSL_DOWNLINK_PROBE_TIMEOUT = 5.0" in _src("const.py"), True)
+
+# ③：诊断同灯多绑定归到键列表
+check("诊断收集全部归属", "target_aliases: dict[str, list[tuple[str, int | None]]]" in _src("diagnostics.py"), True)
+check("诊断输出键列表", "\"related_key_nos\": related_keys" in _src("diagnostics.py"), True)
+check("诊断输出归属明细", "\"related_bindings\": [" in _src("diagnostics.py"), True)
+
+# 20) V1.0.4 新增能力接线与文档版本一致性
+check("event 平台文件存在", (_PKG_DIR / "event.py").exists(), True)
+check("按键事件识别模块存在", (_PKG_DIR / "scene_key_events.py").exists(), True)
+check("event 平台已注册", '"event"' in _src("__init__.py"), True)
+check("button 平台已注册", '"button"' in _src("__init__.py"), True)
+check("本地按键按钮实体已实现", "OrviboLocalKeyButton" in _src("button.py"), True)
+check("场景绑定拓扑已导出诊断", "scene_key_bindings" in _src("diagnostics.py"), True)
+check("云端下行探活已接入", "_probe_downlink" in _src("ssl_client.py"), True)
+for _doc, _needle in (
+    ("README.md", "1.0.4"),
+    ("CHANGELOG.md", "## 1.0.4"),
+    ("NOTICE.md", "1.0.4"),
+):
+    _doc_path = _BASE.parent / _doc
+    if not _doc_path.exists():
+        _doc_path = _BASE / _doc
+    if _doc_path.exists():
+        check(f"文档版本一致({_doc})", _needle in _doc_path.read_text(encoding="utf-8"), True)
 
 print()
 if failures:

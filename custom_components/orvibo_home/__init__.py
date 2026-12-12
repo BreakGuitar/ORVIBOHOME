@@ -45,7 +45,7 @@ from .service_handlers import async_register_services
 
 _LOGGER = logging.getLogger(__name__)
 
-PLATFORMS = ("switch", "light", "cover", "sensor", "binary_sensor", "climate", "fan", "camera", "select", "number", "button")
+PLATFORMS = ("switch", "light", "cover", "sensor", "binary_sensor", "climate", "fan", "camera", "select", "number", "button", "event")
 
 # 本集成仅通过配置项使用，不读取 configuration.yaml。
 # 新版 HA 要求 empty_config_schema 传入 domain 参数。

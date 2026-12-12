@@ -2,7 +2,7 @@
 
 Home Assistant 自定义集成，用于接入欧瑞博（ORVIBO / 智家365 / HomeMate）家庭设备。
 
-- 版本：**1.0.3**（2026-12-12）
+- 版本：**1.0.4**（2026-12-12）
 - 集成域名：`orvibo_home`
 - HA 显示名：`ORVIBO HOME`
 - 许可证：MIT（见 [LICENSE](LICENSE)）
@@ -13,11 +13,39 @@ Home Assistant 自定义集成，用于接入欧瑞博（ORVIBO / 智家365 / Ho
 
 - 云端 `readtable` 全量设备发现 + SSL 长连接状态推送 + 可选局域网网关直连。
 - 通用设备分类与父子关系推导：按 `deviceType/subType/extAddr/parentId` 等协议字段判定，不按房间名、设备名、账号或家庭硬编码；同名设备、任意账号/家庭均可直接使用。
-- 实体平台：`light`、`switch`、`cover`、`climate`、`fan`、`camera`、`select`、`number`、`button`、`sensor`、`binary_sensor`。
+- 实体平台：`light`、`switch`、`cover`、`climate`、`fan`、`camera`、`select`、`number`、`button`、`sensor`、`binary_sensor`、`event`。
 - 属性读取：亮度、色温、缓亮/缓灭、通电状态、硬件/软件版本、门锁状态与电量、浴霸运行模式等。
 - 控制：灯（开关/亮度/色温）、窗帘、空调/地暖、新风、晾衣架、智能浴霸（7 模式 + 智能恒温开关 + 温度滑块）、MixSwitch 全开/全关按钮。
 - 门锁：事件截图/录像、历史记录、用户名称映射、临时密码下发/撤销/查询。
-- 诊断：设备传输路径（LAN / 云端 / 双通道）、设备原始状态与设置导出。
+- 无线场景开关：按云端 `remoteBind` 拓扑生成「按键1」…「按键6」按钮代理，可复现按键原有绑定（单灯开/关/取反、场景全开/全关）；同时提供「按键事件」实体与 `orvibo_home_scene_key_event` 总线事件，可自行接到自动化。
+- 诊断：设备传输路径（LAN / 云端 / 双通道）、设备原始状态与设置导出、按键绑定拓扑（`scene_bindings` / `scene_key_bindings`）与按键样本帧。
+
+## 无线场景开关的按键
+
+电池版无线场景开关（`deviceType=132`）在 Home Assistant 里会有两类实体：
+
+| 实体 | 作用 |
+| --- | --- |
+| `button.…_按键1` … `button.…_按键6` | 点按等同按下面板上的实体键，按云端绑定关系下发（只有配置了绑定的键才会生成动作） |
+| `event.…_按键事件` | 记录最近一次按键事件（`press` / `single_press` / `double_press` / `long_press`），状态属性含按键号与绑定目标 |
+
+按键绑定以云端 `remoteBind` 为准：设备目标做开/关/取反，场景目标按成员表批量下发。设备增删按键绑定后需重载集成，按钮才会按新拓扑重建。
+
+事件总线用法示例：
+
+```yaml
+trigger:
+  - platform: event
+    event_type: orvibo_home_scene_key_event
+    event_data:
+      key_no: 3
+action:
+  - service: light.toggle
+    target:
+      entity_id: light.study_lamp
+```
+
+按键动作在后台执行（场景批量下发可能耗时数秒），按钮点击会立即返回；同一按键 1 秒内重复点击会被去抖，动作未结束时再点会记作「最后一击」，结束后补跑一次。
 
 ## 安装
 
@@ -92,6 +120,8 @@ python tests/verify.py
 - **设备显示离线**：云端 `deviceStatus` 记录可能长时间不刷新；集成按设备类型使用不同的可信窗口，并可由 LAN 推送纠正。
 - **灯开关状态与亮度不一致**：灯的开/关以协议开关位为准，亮度在关灯后仍可能保留；这是设备真实行为，不是错误。
 - **浴霸模式与 App 不一致**：浴霸的 7 个业务模式由 `select` 实体提供，`climate` 实体只用于空调/地暖。
+- **点「按键N」灯不动**：先确认该键在 App 里确实有绑定（诊断导出的 `scene_bindings` 可查），再看日志是否有「按键 N 复现绑定动作」。若动作已下发但灯没响应，多为局域网网关排队或超时，可在选项里改用「自动 / 仅云端」传输模式对照。
+- **按键事件实体一直没状态**：物理按键的上报帧尚未确认，本版本按键事件依赖设备上报显式 `keyNo`；未识别时只能用按钮代理，诊断里的 `scene_key_packets` 会保留样本帧便于核对。
 
 ## 目录结构
 

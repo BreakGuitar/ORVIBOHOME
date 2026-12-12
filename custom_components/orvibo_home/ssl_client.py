@@ -12,7 +12,7 @@ from .pending_requests import PendingRequests
 from .const import (
     CERT_DIR_NAME, CLIENT_CERT_FILE, CLIENT_KEY_FILE, SERVER_CA_FILE,
     ID_UNSET, DEFAULT_KEY,
-    SSL_MAX_RECONNECT_ATTEMPTS,
+    SSL_MAX_RECONNECT_ATTEMPTS, SSL_DOWNLINK_PROBE_TIMEOUT,
     CMD_HELLO, CMD_LOGIN, CMD_STATE_UPDATE, CMD_CONTROL, CMD_HEARTBEAT, CMD_HANDSHAKE,
     CMD_CLOTHES_HORSE_STATE,
     CMD_COS_AUTH, CMD_TEMP_PASSWORD, CMD_DELETE_AUTHORIZATION,
@@ -93,6 +93,12 @@ class SSLClient:
         self.heartbeat_response_timeout: float = 15.0
         # 监听循环读超时（秒）：半开连接上 readexactly 不再无限阻塞。
         self.read_timeout: float = 300.0
+        # 登录成功后主动探活（发一次心跳等回包）的超时，见 const 注释。
+        self.downlink_probe_timeout: float = SSL_DOWNLINK_PROBE_TIMEOUT
+        # 连续探活失败次数：超过上限就先接受连接，避免"云端一直不回包"时
+        # 陷入永远连不上（旧行为虽然 4 分钟才发现，但至少能用 LAN）。
+        self._downlink_probe_misses: int = 0
+        self.DOWNLINK_PROBE_MAX_MISSES = 1
         # 当前在途心跳回包（一次只有一个）
         self._heartbeat_pending: Optional[asyncio.Future] = None
         # 登录等待机制
@@ -276,6 +282,32 @@ class SSLClient:
                     login_result = await self._send_login()
                     _LOGGER.debug("SSL登录结果: %s", login_result)
                     if login_result:
+                        # 登录成功 ≠ 下行可用：真机 10:37 会话登录成功但随后
+                        # 2 分 16 秒 0 条推送、两次心跳全超时（云端会话粘滞）。
+                        # 这里立刻探活，把发现死链的时间从 ~4 分钟压到几秒。
+                        if await self._probe_downlink():
+                            self._downlink_probe_misses = 0
+                        else:
+                            self._downlink_probe_misses += 1
+                            if (
+                                self._downlink_probe_misses
+                                <= self.DOWNLINK_PROBE_MAX_MISSES
+                            ):
+                                _LOGGER.warning(
+                                    "SSL 登录成功但下行无回包（探活第 %d 次），断开重连",
+                                    self._downlink_probe_misses,
+                                )
+                                self.connected = False
+                                await self._disconnect()
+                                raise ConnectionError("downlink probe failed")
+                            _LOGGER.warning(
+                                "下行探活连续 %d 次无回包，先接受当前连接"
+                                "（避免无限重连，心跳/watchdog 仍会兜底）",
+                                self._downlink_probe_misses,
+                            )
+                            # 重置计数：下次断线重连再给一次探活机会，
+                            # 避免一次坏运气让探活永久失效。
+                            self._downlink_probe_misses = 0
                         _LOGGER.debug("启动心跳保活任务...")
                         self._heartbeat_task = self.hass.async_create_background_task(
                             self._heartbeat_loop(),
@@ -921,6 +953,36 @@ class SSLClient:
             _LOGGER.debug(f"[控制响应] device={device_id} 在 {effective_timeout}s 内未收到响应")
         return result
 
+    async def _probe_downlink(self) -> bool:
+        """登录后下行探活：发一次 cmd=32 心跳，短超时等回包。
+
+        只验证"这条连接还能不能收到云端数据"，不做重试、不写计数；
+        失败后的处置（断开重连 / 接受连接）由 connect_and_login 决定。
+        """
+        key = self.session_key
+        if not key or key == DEFAULT_KEY.encode("utf-8"):
+            _LOGGER.debug("下行探活跳过：session_key 未就绪")
+            return False
+        try:
+            if not await self._send_packet(HomemateJsonData.ssl_heartbeat(), key):
+                return False
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 - 探活失败一律视为不可用
+            _LOGGER.debug("下行探活发送失败: %s", err)
+            return False
+
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._heartbeat_pending = future
+        try:
+            await asyncio.wait_for(future, timeout=self.downlink_probe_timeout)
+            _LOGGER.debug("下行探活通过（心跳回包已确认）")
+            return True
+        except asyncio.TimeoutError:
+            return False
+        finally:
+            self._heartbeat_pending = None
+
     async def _heartbeat_loop(self):
         """心跳保活循环：请求-响应式（发送 cmd=32 并等待服务端回包）。
 
@@ -955,9 +1017,9 @@ class SSLClient:
                 _LOGGER.debug("心跳任务被取消，退出循环")
                 return
             except Exception as e:
-                _LOGGER.error(f"心跳发送异常: {str(e)}")
                 self._heartbeat_failures += 1
                 if self._heartbeat_failures >= self.HEARTBEAT_MAX_FAILURES:
+                    _LOGGER.error(f"心跳发送异常: {str(e)}")
                     _LOGGER.error(
                         f"连续{self._heartbeat_failures}次心跳失败，关闭连接触发重连"
                     )
@@ -969,6 +1031,14 @@ class SSLClient:
                     except Exception:  # noqa: BLE001
                         pass
                     return
+                # 单次抖动很常见（回包被 NAT/云端挤掉），只提示不刷 ERROR，
+                # 连续失败到阈值才按错误处理。降噪后日志里 ERROR 只剩真断连。
+                _LOGGER.warning(
+                    "心跳异常（第 %d/%d 次，达阈值将重连）: %s",
+                    self._heartbeat_failures,
+                    self.HEARTBEAT_MAX_FAILURES,
+                    e,
+                )
                 await asyncio.sleep(1)
         _LOGGER.debug("心跳保活循环结束")
 

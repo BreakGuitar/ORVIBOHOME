@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from ..const import LAN_CONTROL_TIMEOUT
 from ..packet import HomemateJsonData
 from .privacy import mask_identifier
 
@@ -38,7 +39,9 @@ class LanControlAdapter:
             lan_payload.get("cmd"),
         )
         try:
-            response = await self._gateway_manager.send(uid, lan_payload, timeout=8.0)
+            response = await self._gateway_manager.send(
+                uid, lan_payload, timeout=LAN_CONTROL_TIMEOUT
+            )
         except Exception as error:  # noqa: BLE001
             _LOGGER.debug("LAN 控制发送失败: %s", type(error).__name__)
             return False

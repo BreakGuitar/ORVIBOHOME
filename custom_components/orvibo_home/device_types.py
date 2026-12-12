@@ -350,6 +350,8 @@ _P_BINARY = "binary_sensor"
 _P_CAMERA = "camera"
 _P_SELECT = "select"
 _P_NUMBER = "number"
+_P_EVENT = "event"
+_P_BUTTON = "button"
 
 # 单一事实来源：deviceTypeId → 识别规则
 DEVICE_PROFILES: Dict[int, DeviceRule] = {
@@ -388,7 +390,8 @@ DEVICE_PROFILES: Dict[int, DeviceRule] = {
     143: DeviceRule(DeviceCategory.MIX_SWITCH, frozenset({_P_SWITCH})),
     150: DeviceRule(DeviceCategory.SMART_REMOTE),
     152: DeviceRule(DeviceCategory.OTHER),   # MixSense S360
-    132: DeviceRule(DeviceCategory.WIRELESS_SCENE_SWITCH, frozenset({_P_SENSOR})),  # 电池版无线场景开关（按键绑定型）
+    # 电池版无线场景开关（按键绑定型）：只读sensor + 按键事件实体
+    132: DeviceRule(DeviceCategory.WIRELESS_SCENE_SWITCH, frozenset({_P_SENSOR, _P_EVENT, _P_BUTTON})),
     500: DeviceRule(DeviceCategory.MONO_LIGHT, frozenset({_P_LIGHT})),  # MixSwitch 灯通道
     501: DeviceRule(
         DeviceCategory.MONO_LIGHT,

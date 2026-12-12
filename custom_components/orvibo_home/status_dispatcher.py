@@ -8,6 +8,7 @@ from typing import Any, Callable, MutableMapping, Optional
 
 from .device_types import DeviceCategory, classify_device
 from .parsers import get_state_parser
+from .scene_key_events import extract_scene_key_event, is_scene_key_device
 from .state_store import StateSource, StateStore
 
 
@@ -15,6 +16,7 @@ _LOGGER = logging.getLogger(__name__)
 
 StateCallback = Callable[[dict[str, Any], dict[str, Any], str], None]
 LockCallback = Callable[[str, dict[str, Any]], None]
+SceneKeyCallback = Callable[[str, dict[str, Any], dict[str, Any]], None]
 UpdatedCallback = Callable[[], None]
 DeviceLabel = Callable[[str], str]
 
@@ -45,6 +47,7 @@ class StatusUpdateDispatcher:
         on_lock_transient: StateCallback,
         on_lock_message: LockCallback,
         on_lock_event: LockCallback,
+        on_scene_key: SceneKeyCallback,
         on_updated: UpdatedCallback,
         device_label: Optional[DeviceLabel] = None,
         clock: Callable[[], float] = time.time,
@@ -60,6 +63,7 @@ class StatusUpdateDispatcher:
         self._on_lock_transient = on_lock_transient
         self._on_lock_message = on_lock_message
         self._on_lock_event = on_lock_event
+        self._on_scene_key = on_scene_key
         self._on_updated = on_updated
         self._device_label = device_label or (lambda value: value)
         self._clock = clock
@@ -177,6 +181,15 @@ class StatusUpdateDispatcher:
             candidate,
             source,
         )
+
+        # 无线场景开关按键事件：只认显式携带按键编号的推送，
+        # 无法确认的帧仍留在诊断样本池里，不臆造协议。
+        if is_scene_key_device(device):
+            key_event = extract_scene_key_event(
+                device, raw_status, source.name.lower()
+            )
+            if key_event is not None:
+                self._on_scene_key(device_id, raw_status, key_event)
 
         if (
             device_type == 522
