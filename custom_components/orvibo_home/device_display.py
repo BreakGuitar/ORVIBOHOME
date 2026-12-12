@@ -365,7 +365,11 @@ def resolve_model_display(
 
     appliance = _as_mapping(props.get("appliances"))
     appliance_type = str(appliance.get("type") or "").strip()
-    if appliance_type:
+    # 云端对未设置品类的设备会下发 appliances.type="notSet" 这类占位值。
+    # 旧逻辑直接把它当产品名返回，触屏面板回路（type=501）在诊断里就显示
+    # "notSet"。占位值/泛化品类词与 PDI、目录名走同一套过滤，缺证据时
+    # 继续下落到类别兜底名，不臆造型号。
+    if appliance_type and not _is_generic_product_name(appliance_type):
         return _APPLIANCE_MODEL_NAMES.get(appliance_type, appliance_type)
 
     # 部件/回路与主控共用 model（如触屏面板 pid），原始串对用户无意义；

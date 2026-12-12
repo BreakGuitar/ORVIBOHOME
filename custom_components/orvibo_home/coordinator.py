@@ -19,7 +19,7 @@ from .device_types import (
     DeviceCategory,
     classify_device,
 )
-from .redact import fingerprint
+from .redact import fingerprint, mask_id
 from .models import AccountCredentials
 from .cloud import CHINA_CLOUD, CloudEndpoint, cloud_candidates
 from .state_store import StateSource, StateStore
@@ -58,6 +58,7 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
     EMERGENCY_RESET_DELAY = 180  # 紧急按钮触发后恢复延时（秒），3分钟
     LOCK_RESET_DELAY = 5  # 门锁门铃/开锁事件触发后恢复延时（秒）
     LOCK_DOOR_OPEN_WINDOW = 30  # 开锁 → 开门 的归属窗口（秒）
+    KEY_ACTION_LOG_LIMIT = 50  # 按键动作下发诊断缓冲条数
     
     def __init__(
         self,
@@ -102,6 +103,10 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         
         # 调试信息：记录最近收到的原始状态推送（仅内存，日志/诊断均脱敏）
         self._cmd42_log: list[dict] = []
+        # 按键动作下发诊断缓冲：按下 → 复现动作 → 结果 → 耗时 → 通道。
+        # 与 _cmd42_log（入站帧）互补，用于定位"键按下后到底有没有下发、
+        # 走了哪条通道、耗时多久"。仅内存，导出时 ID 指纹化。
+        self._key_action_log: list[dict] = []
         # 场景成员批量下发的协调器级并发闸门：多个按键/场景同时触发也共享，
         # 保证同一时刻在飞的 LAN 控制请求不超过 SCENE_MEMBER_CONCURRENCY。
         self._scene_concurrency = asyncio.Semaphore(SCENE_MEMBER_CONCURRENCY)
@@ -266,7 +271,7 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             state = self.device_states.get(device_id)
             if state and state.get("motion_detected"):
                 state["motion_detected"] = False
-                _LOGGER.debug(f"[人体传感器] {device_id[:12]}... 延时{self.MOTION_RESET_DELAY}秒后恢复为未触发")
+                _LOGGER.debug("[人体传感器] %s 延时%s秒后恢复为未触发", mask_id(device_id), self.MOTION_RESET_DELAY)
                 self.async_update_listeners()
         
         self._motion_reset_tasks[device_id] = asyncio.create_task(reset_motion())
@@ -286,7 +291,7 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             state = self.device_states.get(device_id)
             if state and state.get("emergency_state"):
                 state["emergency_state"] = False
-                _LOGGER.debug(f"[紧急按钮] {device_id[:12]}... 延时{self.EMERGENCY_RESET_DELAY}秒后恢复为正常")
+                _LOGGER.debug("[紧急按钮] %s 延时%s秒后恢复为正常", mask_id(device_id), self.EMERGENCY_RESET_DELAY)
                 self.async_update_listeners()
 
         self._emergency_reset_tasks[device_id] = asyncio.create_task(reset_emergency())
@@ -894,9 +899,9 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 continue
             try:
                 await self.ssl_client.send_clothes_horse_query(device_id=device_id)
-                _LOGGER.debug(f"[晾衣架初始查询] 已下发 cmd=100 device={device_id}")
+                _LOGGER.debug("[晾衣架初始查询] 已下发 cmd=100 device=%s", mask_id(device_id))
             except Exception as e:
-                _LOGGER.warning(f"[晾衣架初始查询] {device_id} 失败: {e}")
+                _LOGGER.warning("[晾衣架初始查询] %s 失败: %s", mask_id(device_id), e)
 
     async def _wait_for_control_response(self, device_id: str) -> dict | None:
         """发送控制后等待设备返回状态，3秒超时兜底。"""
@@ -936,6 +941,7 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         """
         import asyncio
 
+        started = time.monotonic()
         device = self.devices.get(device_id) or {}
         binding = None
         for item in (device.get("scene_bindings") or []):
@@ -943,7 +949,10 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 binding = item
                 break
         if binding is None:
-            _LOGGER.warning("场景键 %s 在设备 %s 上不存在，无法触发", scene_no, device_id)
+            _LOGGER.warning("场景键 %s 在设备 %s 上不存在，无法触发", mask_id(scene_no), mask_id(device_id))
+            self._record_key_action(kind="scene", scene_no=scene_no, ok=False,
+                                    elapsed_ms=(time.monotonic() - started) * 1000,
+                                    detail="binding_not_found")
             return False
 
         target = binding.get("scene_target_state")
@@ -953,11 +962,17 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 binding.get("bound_scene_name", scene_no),
                 binding.get("bound_scene_type"),
             )
+            self._record_key_action(kind="scene", scene_no=scene_no, ok=False,
+                                    elapsed_ms=(time.monotonic() - started) * 1000,
+                                    detail="unknown_scene_type")
             return False
 
         members = binding.get("scene_members") or []
         if not members:
-            _LOGGER.warning("场景 %s 无成员设备，无法触发", scene_no)
+            _LOGGER.warning("场景 %s 无成员设备，无法触发", mask_id(scene_no))
+            self._record_key_action(kind="scene", scene_no=scene_no, ok=False,
+                                    elapsed_ms=(time.monotonic() - started) * 1000,
+                                    detail="no_members")
             return False
 
         # 批间冷却：上一批刚结束就立刻发下一批是网关被打满的直接成因
@@ -967,7 +982,7 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         loop = asyncio.get_running_loop()
         wait = float(getattr(self, "_scene_cooldown_until", 0.0)) - loop.time()
         if wait > 0:
-            _LOGGER.debug("场景 %s 等待批次冷却 %.2fs", scene_no, wait)
+            _LOGGER.debug("场景 %s 等待批次冷却 %.2fs", mask_id(scene_no), wait)
             await asyncio.sleep(wait)
 
         async def _apply(member_id: str) -> bool:
@@ -990,10 +1005,23 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         ok = sum(1 for r in results if r is True)
         _LOGGER.info(
             "触发场景 %s(%s)：成员 %d 台，成功 %d 台",
-            binding.get("bound_scene_name", scene_no), target, len(members), ok,
+            binding.get("bound_scene_name") or mask_id(scene_no), target, len(members), ok,
         )
         # 本批结束即开始冷却，下一次场景触发会等满窗口再下发
         self._scene_cooldown_until = loop.time() + SCENE_BATCH_COOLDOWN_SECONDS
+        _transport = getattr(self.control, "last_transport", None)
+        channel = None
+        if _transport is not None:
+            channel = next(
+                (v for m in members
+                 if (v := _transport(m.get("device_id")))),
+                None,
+            )
+        self._record_key_action(
+            kind="scene", scene_no=scene_no, key_no=binding.get("key_no"),
+            ok=ok > 0, elapsed_ms=(time.monotonic() - started) * 1000,
+            channel=channel, detail=f"{ok}/{len(members)}",
+        )
         return ok > 0
 
     async def async_publish_local_key(
@@ -1007,6 +1035,8 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         device = self.devices.get(device_id) or {}
         payload = build_local_key_event(device, key_no, action, "local")
         self._publish_scene_key_event(device_id, {}, payload)
+        self._record_key_action(kind="local_event", key_no=key_no, ok=True,
+                                detail=action)
         return payload
 
     def local_key_debounced(self, device_id: str, key_no: int) -> bool:
@@ -1022,6 +1052,8 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         self._local_key_press_times = times
         if not allowed:
             _LOGGER.debug("按键 %s 在去抖窗口内重复按下，忽略绑定动作", key_no)
+            self._record_key_action(kind="debounced", key_no=key_no,
+                                    detail="duplicate_in_window")
         return not allowed
 
     def _spawn_key_task(self, key: tuple, job: Any) -> bool:
@@ -1065,6 +1097,40 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 self._start_key_task(key)
                 return
         self._key_action_factories.pop(key, None)
+
+    def _record_key_action(
+        self,
+        *,
+        kind: str,
+        key_no: int | None = None,
+        scene_no: str | None = None,
+        target_id: str | None = None,
+        ok: bool = False,
+        elapsed_ms: float | None = None,
+        channel: str | None = None,
+        detail: str = "",
+    ) -> None:
+        """记一条按键动作下发诊断（仅内存，ID 在导出时统一指纹化）。
+
+        kind: local_event / scene / toggle / unsupported / debounced。
+        channel 取控制执行器记录的最近一次下发通道（lan/cloud）。
+        """
+        self._key_action_log.append({
+            "ts": time.time(),
+            "kind": kind,
+            "key_no": key_no,
+            # 下面几个 ID 字段先原样存内存，诊断导出时经指纹化函数处理，
+            # 保证与 devices / scene_key_packets 使用同一套盐可关联。
+            "scene_no": scene_no,
+            "target_id": target_id,
+            "ok": bool(ok),
+            "elapsed_ms": round(elapsed_ms, 1) if elapsed_ms is not None else None,
+            "channel": channel,
+            "detail": detail,
+        })
+        overflow = len(self._key_action_log) - self.KEY_ACTION_LOG_LIMIT
+        if overflow > 0:
+            del self._key_action_log[:overflow]
 
     def schedule_key_bindings(self, device_id: str, key_no: int) -> bool:
         """把按键绑定动作放到后台执行，让 button 的 async_press 立即返回。"""
@@ -1146,10 +1212,17 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                     key_no, fingerprint(target, self._redaction_salt),
                     action.get("evidence"), "on" if current else "off",
                 )
+                t0 = time.monotonic()
                 result = (
                     await self.async_turn_off(target)
                     if current
                     else await self.async_turn_on(target)
+                )
+                self._record_key_action(
+                    kind="toggle", key_no=key_no, target_id=target,
+                    ok=bool(result), elapsed_ms=(time.monotonic() - t0) * 1000,
+                    channel=self.control.last_transport(target),
+                    detail=f"evidence={action.get('evidence')}",
                 )
                 if result:
                     # 记下意图：反馈没回填前以它为准，避免下一次按下读到旧状态
@@ -1159,6 +1232,11 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
                 _LOGGER.debug(
                     "按键 %s 的绑定动作未验证(%s)，仅发布按键事件",
                     key_no, action.get("reason"),
+                )
+                self._record_key_action(
+                    kind="unsupported", key_no=key_no,
+                    target_id=str(action.get("target_id") or "") or None,
+                    ok=False, detail=str(action.get("reason") or ""),
                 )
         return ok
 
@@ -1221,8 +1299,8 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             return False
 
         _LOGGER.debug(
-            f"下发空调控制 {device_id} scope={scope} order={order} "
-            f"v1={value1}, v2={value2}, v3={value3}, v4={value4}"
+            "下发空调控制 %s scope=%s order=%s v1=%s, v2=%s, v3=%s, v4=%s",
+            mask_id(device_id), scope, order, value1, value2, value3, value4,
         )
         if scope == "lan":
             try:
@@ -1240,14 +1318,14 @@ class OrviboMeshCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             except Exception as error:  # noqa: BLE001 - cloud fallback is intentional
                 _LOGGER.debug(
                     "LAN 空调控制失败，回退云端: device=%s error=%s",
-                    device_id,
+                    mask_id(device_id),
                     type(error).__name__,
                 )
                 ok = False
             if ok:
                 self._apply_ac_optimistic(device_id, value1, value2, value3, value4)
                 return ok
-            _LOGGER.debug("LAN 空调控制未确认，回退 SSL: device=%s", device_id)
+            _LOGGER.debug("LAN 空调控制未确认，回退 SSL: device=%s", mask_id(device_id))
 
         if (
             not self.ssl_client

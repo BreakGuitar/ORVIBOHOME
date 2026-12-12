@@ -244,7 +244,9 @@ async def _probe_ssl_credentials(
         retry_interval=0,
     )
     try:
-        ok = await client.connect_and_login(max_attempts=1, hello_wait=1.0)
+        ok = await client.connect_and_login(
+            max_attempts=1, hello_wait=1.0, probe_only=True
+        )
         if ok:
             return True
         status = getattr(client, "_login_status", None)

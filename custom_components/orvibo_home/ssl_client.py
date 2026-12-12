@@ -242,8 +242,15 @@ class SSLClient:
         self,
         max_attempts: int = SSL_MAX_RECONNECT_ATTEMPTS,
         hello_wait: float = 3.0,
+        probe_only: bool = False,
     ):
-        """连接并登录。max_attempts/hello_wait 供配置流程的轻量探针使用。"""
+        """连接并登录。max_attempts/hello_wait/probe_only 供配置流程的轻量探针使用。
+
+        probe_only：只为校验凭据，登录后不启动心跳/下行探活。探测连接随后
+        会被配置流程立即断开，旧行为会先启动心跳任务再取消它，日志里像是
+        正式通道被异常掐断；探测也不需要判断下行是否可用（此时还没有业务
+        通道），省下的探活等待还能缩短配置流程。
+        """
         if self.connected:
             return True
         self._closed = False
@@ -282,6 +289,11 @@ class SSLClient:
                     login_result = await self._send_login()
                     _LOGGER.debug("SSL登录结果: %s", login_result)
                     if login_result:
+                        if probe_only:
+                            # 配置流程的凭据探测：登录响应本身就是凭据校验结果，
+                            # 不启动心跳/下行探活，也不触发重连后的全量重同步。
+                            _LOGGER.debug("凭据探测连接已登录，跳过下行探活与心跳任务")
+                            return True
                         # 登录成功 ≠ 下行可用：真机 10:37 会话登录成功但随后
                         # 2 分 16 秒 0 条推送、两次心跳全超时（云端会话粘滞）。
                         # 这里立刻探活，把发现死链的时间从 ~4 分钟压到几秒。

@@ -19,6 +19,23 @@ _REDACTED: Final = "<redacted>"
 _MAX_DEPTH: Final = 6
 _MAX_ITEMS: Final = 50
 
+# 日志用的固定盐：日志指纹需跨会话/跨模块一致，便于把同一设备号关联起来，
+# 而诊断盐是每次启动随机的（不可跨会话关联）。device_id/scene_no 均为长随机
+# 串，sha256 前缀不可反推，固定盐不会泄露原文。
+_LOG_SALT: Final = b"orvibo_home_log_v1"
+
+
+def mask_id(value: object) -> str:
+    """把日志里的设备号/场景号变成短指纹 ``<id:xxxxxxxxxxxx>``。
+
+    与诊断的 ``fingerprint`` 同风格，但使用固定盐，保证日志跨会话可读关联；
+    仅用于日志，不用于需要强隔离的诊断导出。
+    """
+    digest = hashlib.sha256(
+        _LOG_SALT + str(value).encode("utf-8", errors="replace")
+    ).hexdigest()
+    return f"<id:{digest[:12]}>"
+
 _SECRET_KEYS: Final = frozenset(
     {
         "accesstoken",
@@ -82,6 +99,13 @@ def _redacted_key(key: object, salt: bytes) -> str:
     text = str(key)
     if _SAFE_FIELD_NAME.fullmatch(text) and not _HEX_IDENTIFIER_KEY.fullmatch(text):
         return text
+    # 已知凭据字段名（可能含 '-'、空格等非安全字符，归一化后仍落在名单里）
+    # 本身不是秘密。保留归一化后的可读字段名，避免诊断出现
+    # "<id:..>": "<redacted>" 这种字段名与值都不可读的"双盲"条目——
+    # 排障时至少要能看出是哪个凭据字段被打了码。值依旧由 redact_packet 打码。
+    normalized = _normalized_key(text)
+    if normalized in _SECRET_KEYS:
+        return normalized
     return fingerprint(text, salt)
 
 

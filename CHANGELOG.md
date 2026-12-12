@@ -1,5 +1,34 @@
 # 变更记录
 
+## 1.0.5 — 2026-12-13
+
+浴霸展示与控制体验升级，诊断与日志脱敏增强，基于 1.0.4。本版合并了 1.0.4 之后的四批增量更新。
+
+### 浴霸卡片
+
+- 新增内嵌自定义卡片 `orvibo-bath-heater-card.js`（纯原生 JS，无第三方依赖），沿用门锁卡片的自动注入机制：集成加载后自动进前端，用户无需安装 HACS 或手动添加 resource。
+- 界面提供 7 个主机模式按钮网格（取暖/换气/吹风/干燥/沐浴/智能恒温/关闭，当前高亮）、照明开关、恒温目标温度滑块；顶部显示设备名/当前模式/在线徽章。
+- 实体零配置自动发现（按 unique_id 前缀归类 + 按设备分组，照明带 device_id 与设备号子串双重兜底）；多台浴霸可在配置中指定 `device_id`，个别环境照明未自动关联时可用 `light_entity` 手动指定。
+- 交互全走现有实体标准服务（模式 `select.select_option`、照明 `light.turn_on/off`、温度 `number.set_value`），不依赖自定义服务；模式切换等状态回推、温度滑块松手提交。
+- `__init__.py` 卡片资源注册由单文件改为循环注册两张卡片，各带 mtime 版本号绕缓存，单卡失败不影响另一张。
+
+### 浴霸照明控制修复
+
+- 修复浴霸自带照明（type=501/sub=428）开关失效：`power_route` 原先无专属分支，兜底走 `send_control_light`（老协议 `order=on` + value1/4），而该灯按新版属性协议 `properties.onoff.status` 上报，设备不认导致无回包。
+- 将 `BATH_HEATER_LIGHT` 并入 `send_control_switch` 分支，下发 `set property` + `onoff.status`，与 `mono_light`(501/426) 及自身状态解析保持一致。
+
+### 诊断与日志
+
+- 新增按键动作下发缓冲 `_key_action_log`（50 条环形）及诊断 `key_action_log`：记录按下 → 复现动作 → 结果 → 耗时 → 通道（lan/cloud），与入站帧样本池互补，设备号/场景号指纹化。
+- 新增 `mask_id()` 固定盐短指纹用于日志 ID 脱敏，跨会话可关联；修复诊断 `_redacted_key` 对已知凭据字段名过度脱敏导致的「双盲」条目。
+- 云端下行探活加入配置流程凭据探测专用参数 `probe_only`，探测连接登录后不再启动心跳/下行探活，消除启动期多余连接与误判。
+
+### 显示与兼容性
+
+- `resolve_model_display` 过滤云端 `appliances.type` 占位值（notSet/null/泛化品类），不再把占位值当产品名，缺证据时下落到类别兜底名。
+- climate 弃用属性改 `native_*`（native_temperature_unit / native_current_temperature / native_target_temperature），消除 2027.11 弃用告警，行为不变。
+- 导出设备服务（`handle_dump_devices`）两行 `shutil.copy2` 由事件循环移入线程池，消除 HA blocking call 警告，行为不变。
+
 ## 1.0.4 — 2026-12-12
 
 无线场景开关（电池版）按键接入 HA，按键控制链路可靠性收敛，基于 1.0.3。

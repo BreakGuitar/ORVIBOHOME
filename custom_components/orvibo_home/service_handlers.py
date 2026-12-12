@@ -528,10 +528,15 @@ async def async_register_services(hass: HomeAssistant) -> None:
                 _write_dump_files, out_dir, document, devices, stamp
             )
             # 固定文件名 latest.*，避免用户因时间戳变化找不到最新导出。
-            import shutil as _shutil
+            # copy2 是同步文件 I/O，必须放进线程池，否则 HA 会报
+            # "blocking call to open inside the event loop"。
+            def _copy_latest() -> None:
+                import shutil as _shutil
 
-            _shutil.copy2(json_path, out_dir / "latest.json")
-            _shutil.copy2(csv_path, out_dir / "latest.csv")
+                _shutil.copy2(json_path, out_dir / "latest.json")
+                _shutil.copy2(csv_path, out_dir / "latest.csv")
+
+            await hass.async_add_executor_job(_copy_latest)
         except Exception as exc:  # noqa: BLE001
             _LOGGER.error("写入导出文件失败: %s", exc, exc_info=True)
             raise ServiceValidationError(f"写入文件失败: {exc}") from exc

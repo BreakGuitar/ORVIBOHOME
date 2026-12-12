@@ -72,13 +72,15 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_setup(hass: HomeAssistant, config: dict):
     """设置服务"""
-    # 注册内嵌门锁卡片资源（纯原生 JS，无需第三方插件）
+    # 注册内嵌卡片资源（纯原生 JS，无需第三方插件）
+    # orvibo-door-lock-card.js —— 门锁状态与临时密码
+    # orvibo-bath-heater-card.js —— 浴霸模式/恒温/照明（增量新增）
     try:
         from pathlib import Path
 
         www_dir = Path(__file__).parent / "www"
         _LOGGER.info(
-            "门锁卡片资源注册检查: www_dir=%s exists=%s",
+            "卡片资源注册检查: www_dir=%s exists=%s",
             www_dir,
             www_dir.is_dir(),
         )
@@ -96,22 +98,27 @@ async def async_setup(hass: HomeAssistant, config: dict):
                     hass.http.register_static_path("/orvibo_home/www", str(www_dir))
             except (AttributeError, TypeError):
                 hass.http.register_static_path("/orvibo_home/www", str(www_dir))
-            try:
-                _js_ver = str(int((www_dir / "orvibo-door-lock-card.js").stat().st_mtime))
-            except OSError:
-                _js_ver = "0"
-            js_url = f"/orvibo_home/www/orvibo-door-lock-card.js?v={_js_ver}"
-            try:
-                if add_extra_js_url is not None:
-                    add_extra_js_url(hass, js_url)
-                else:
+            # 单个卡片注册失败不影响其他卡片，逐个处理
+            for _card_js in (
+                "orvibo-door-lock-card.js",
+                "orvibo-bath-heater-card.js",
+            ):
+                try:
+                    _js_ver = str(int((www_dir / _card_js).stat().st_mtime))
+                except OSError:
+                    _js_ver = "0"
+                js_url = f"/orvibo_home/www/{_card_js}?v={_js_ver}"
+                try:
+                    if add_extra_js_url is not None:
+                        add_extra_js_url(hass, js_url)
+                    else:
+                        hass.components.frontend.add_extra_js_url(hass, js_url)
+                except (AttributeError, TypeError):
+                    # 旧版 HA：hass.components 方式
                     hass.components.frontend.add_extra_js_url(hass, js_url)
-            except (AttributeError, TypeError):
-                # 旧版 HA：hass.components 方式
-                hass.components.frontend.add_extra_js_url(hass, js_url)
-            _LOGGER.info("门锁卡片资源已注册")
+                _LOGGER.info("卡片资源已注册: %s", _card_js)
     except Exception:  # noqa: BLE001 - 卡片注册失败不影响核心功能
-        _LOGGER.warning("门锁卡片资源注册失败（不影响其他功能）", exc_info=True)
+        _LOGGER.warning("卡片资源注册失败（不影响其他功能）", exc_info=True)
 
     await async_register_services(hass)
     return True

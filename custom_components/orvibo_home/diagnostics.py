@@ -287,6 +287,31 @@ def _scene_key_diagnostics(
     return packets[-limit:], events[-limit:]
 
 
+def _key_action_diagnostics(coordinator: Any, salt: bytes, now: float) -> list[dict]:
+    """按键动作下发缓冲：按下 → 复现动作 → 结果 → 耗时 → 通道。
+
+    与 scene_key_packets（入站帧）互补；这里记录的是出站下发。设备号/场景号
+    统一指纹化，键号、耗时、通道、结果保留，便于定位"键按了但没生效"是
+    去抖吞掉、未验证动作、还是下发失败/通道回退。
+    """
+    rows: list[dict] = []
+    for entry in getattr(coordinator, "_key_action_log", []):
+        rows.append({
+            "ago_s": round(now - entry["ts"], 1) if entry.get("ts") else None,
+            "kind": entry.get("kind"),
+            "key_no": entry.get("key_no"),
+            "scene_no": (fingerprint(entry["scene_no"], salt)
+                         if entry.get("scene_no") else None),
+            "target_id": (fingerprint(entry["target_id"], salt)
+                          if entry.get("target_id") else None),
+            "ok": entry.get("ok"),
+            "elapsed_ms": entry.get("elapsed_ms"),
+            "channel": entry.get("channel"),
+            "detail": entry.get("detail"),
+        })
+    return rows
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict[str, Any]:
@@ -389,6 +414,8 @@ async def async_get_config_entry_diagnostics(
         "scene_key_bindings": _scene_key_binding_summary(coordinator, salt),
         "scene_key_packets": scene_key_packets,
         "scene_key_events": scene_key_events,
+        # 按键动作下发缓冲（出站），与上面的入站样本池互补。
+        "key_action_log": _key_action_diagnostics(coordinator, salt, now),
     }
     return info
 

@@ -49,7 +49,15 @@ def power_route(
             {"brightness": current_brightness or 255},
         )
 
-    if category in (DeviceCategory.MONO_LIGHT, DeviceCategory.DIMMABLE_LIGHT):
+    if category in (
+        DeviceCategory.MONO_LIGHT,
+        DeviceCategory.DIMMABLE_LIGHT,
+        DeviceCategory.BATH_HEATER_LIGHT,
+    ):
+        # 浴霸照明 501/428 与 mono_light 同为 onoff.status 属性协议设备：
+        # 真机状态走 properties.onoff.status（value1~4 恒为 -1/null），
+        # 必须用 set property（send_control_switch）下发；兜底的
+        # send_control_light 发的是老 value1/order=on 协议，设备不认且无回显。
         return ControlRoute("ssl", "send_control_switch", (is_on,))
 
     if category == DeviceCategory.ZIGBEE_DIMMABLE_LIGHT:

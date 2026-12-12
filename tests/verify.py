@@ -35,7 +35,7 @@ from orvibo_home.device_identity import (  # noqa: E402
 from orvibo_home.const import DEVICE_TYPE_MAP  # noqa: E402
 from orvibo_home.protocol import OrviboDevice, device_to_dict  # noqa: E402
 from orvibo_home.known_device_models import identify_known_device  # noqa: E402
-from orvibo_home.redact import redact_packet  # noqa: E402
+from orvibo_home.redact import redact_packet, mask_id  # noqa: E402
 from orvibo_home.device_display import (  # noqa: E402
     device_family,
     display_model,
@@ -768,6 +768,22 @@ check("可读原始model保留", resolve_model_display({
 check("特殊大类标注优先", resolve_model_display({
     "device_type_raw": 520, "sub_device_type": 456,
     "model": "2000000017", "properties": {}}), "智能浴霸")
+# 触屏面板回路：云端 appliances.type="notSet" 是占位值，不能当产品名显示。
+# 真机诊断里 3 台 type=501 回路因此显示 "notSet"；占位值过滤后按类别兜底。
+_tp_appliance_placeholder = {
+    "device_id": "tp-c1", "device_name": "灯1", "device_type_raw": 501,
+    "sub_device_type": 1007, "model": "20000007d4",
+    "parent_uid": "tp-hub",
+    "properties": {"appliances": {"type": "notSet"}},
+}
+check("触屏面板回路不显示notSet占位型号",
+      resolve_model_display(_tp_appliance_placeholder), "智能单色灯")
+check("真实appliance类型仍转中文名", resolve_model_display({
+    "device_type_raw": 38, "model": "1234567890",
+    "properties": {"appliances": {"type": "Spotlight"}}}), "射灯")
+check("泛化appliance类型不冒充产品名", resolve_model_display({
+    "device_type_raw": 38, "model": "1234567890",
+    "properties": {"appliances": {"type": "灯带"}}}), "调光调色灯")
 check("固件回退到云端version", resolve_firmware_version({
     "model": _HEX_MODEL, "version": "6.1.8", "properties": {}}), "6.1.8")
 check("无版本证据返回None", resolve_firmware_version({
@@ -845,7 +861,7 @@ check("导出推送日志", _e.get("status_push_count"), 1)
 
 
 # 11) V076: 陈旧门控不误伤属性参数 + 筒灯色温单位 + 导出可见性
-from orvibo_home.control_router import color_temp_route  # noqa: E402
+from orvibo_home.control_router import color_temp_route, power_route  # noqa: E402
 from orvibo_home.device_inventory import DeviceInventory  # noqa: E402
 from orvibo_home.state_store import StateStore  # noqa: E402
 from orvibo_home.device_types import DeviceCategory  # noqa: E402
@@ -1537,10 +1553,10 @@ check("二开显示不被动", resolve_model_display({
     "model": "2e13af8e17434961be98f055d68c2166", "properties": {},
 }), "MixSwitch 超级智能开关（二开）")
 
-# 19) V1.0.4 发布检查：命名 / 链接 / 版本 / 署名 / 证书剔除 / 无场景硬编码
+# 19) 发布检查：命名 / 链接 / 版本 / 署名 / 证书剔除 / 无场景硬编码
 _manifest = json.loads((_PKG_DIR / "manifest.json").read_text(encoding="utf-8"))
 check("manifest显示名统一", _manifest["name"], "ORVIBO HOME")
-check("manifest版本统一", _manifest["version"], "1.0.4")
+check("manifest版本统一", _manifest["version"], "1.0.5")
 check("manifest作者统一", _manifest["codeowners"], ["@Breakguitar"])
 check(
     "manifest文档链接统一",
@@ -2070,6 +2086,86 @@ check("无session_key不探活", _nokey_probe, False)
 check("无session_key不发包", _nokey_sent, [])
 
 
+async def _connect_login_cases(probe_only: bool):
+    """真实调用 connect_and_login，核对探测连接不再启动心跳/下行探活。"""
+    client = object.__new__(_SSLClient)
+
+    class _Transport:
+        connected = False
+
+    client.transport = _Transport()
+    client._closed = False
+    client.connected = False
+    client._listening_task = None
+    client._heartbeat_task = None
+    client.session_key = b"k" * 16
+    client._downlink_probe_misses = 0
+    client.retry_interval = 0
+    client.downlink_probe_timeout = 0.2
+    client._heartbeat_pending = None
+    client._has_logged_in_once = True
+    client.on_reconnected = lambda: events.append("reconnected")
+    events: list[str] = []
+
+    async def _connect():
+        events.append("connect")
+        return True
+
+    async def _send_hello():
+        events.append("hello")
+
+    async def _send_login():
+        events.append("login")
+        return True
+
+    async def _disconnect():
+        events.append("disconnect")
+
+    async def _probe_downlink():
+        events.append("downlink")
+        return True
+
+    client._connect = _connect
+    client._send_hello = _send_hello
+    client._send_login = _send_login
+    client._disconnect = _disconnect
+    client._probe_downlink = _probe_downlink
+
+    class _Hass:
+        def async_create_background_task(self, coro, name):
+            events.append(f"task:{name}")
+            coro.close()
+            return None
+
+    client.hass = _Hass()
+    try:
+        result = await client.connect_and_login(
+            max_attempts=1, hello_wait=0, probe_only=probe_only
+        )
+    except Exception as error:  # noqa: BLE001 - 验证桩需暴露异常细节
+        events.append(f"error:{type(error).__name__}:{error}")
+        result = False
+    return result, events
+
+
+_probe_result, _probe_events = asyncio.run(_connect_login_cases(True))
+_full_result, _full_events = asyncio.run(_connect_login_cases(False))
+check("凭据探测登录成功", _probe_result, True)
+check("凭据探测仍完成握手登录",
+      [e for e in _probe_events if e in ("connect", "hello", "login")],
+      ["connect", "hello", "login"])
+check("凭据探测不启动心跳任务",
+      [e for e in _probe_events if "heartbeat" in e], [])
+check("凭据探测不做下行探活", "downlink" in _probe_events, False)
+check("凭据探测不触发重连同步", "reconnected" in _probe_events, False)
+check("正式连接登录成功", _full_result, True)
+check("正式连接仍做下行探活", "downlink" in _full_events, True)
+check("正式连接仍启动心跳",
+      "task:orvibo_home_heartbeat" in _full_events, True)
+check("配置流程使用探测模式",
+      "hello_wait=1.0, probe_only=True" in _src("config_flow.py"), True)
+
+
 async def _probe_scene_concurrency():
     active = 0
     peak = 0
@@ -2097,6 +2193,8 @@ async def _probe_scene_concurrency():
         _scene_concurrency=sem,
         async_turn_on=_turn,
         async_turn_off=_turn,
+        control=types.SimpleNamespace(last_transport=lambda _d: None),
+        _record_key_action=lambda **_kw: None,
     )
     ok = await _Coord.async_trigger_scene(fake, "panel", "sc-on")
     return ok, peak, len(done)
@@ -2126,6 +2224,8 @@ async def _probe_scene_cooldown():
         _scene_concurrency=sem,
         async_turn_on=_turn,
         async_turn_off=_turn,
+        control=types.SimpleNamespace(last_transport=lambda _d: None),
+        _record_key_action=lambda **_kw: None,
     )
     old = _coord_mod.SCENE_BATCH_COOLDOWN_SECONDS
     # 缩短到 0.2s 让验证快跑；生产值由常量断言单独覆盖
@@ -2167,6 +2267,7 @@ async def _probe_background():
         _key_action_rerun=set(),
         _local_key_press_times={},
         async_run_key_bindings=_bindings,
+        _record_key_action=lambda **_kw: None,
     )
     # 未绑定方法调用：把私有调度器显式绑回同一个 fake
     fake._spawn_key_task = lambda key, job: _Coord._spawn_key_task(fake, key, job)
@@ -2225,6 +2326,8 @@ async def _probe_binding_actions():
         _redaction_salt=b"salt",
         _key_target_intents={},
         _last_update_time={},
+        control=types.SimpleNamespace(last_transport=lambda _d: "lan"),
+        _record_key_action=lambda **_kw: None,
     )
     fake._effective_onoff_state = lambda target: _Coord._effective_onoff_state(fake, target)
     results = {
@@ -2316,7 +2419,7 @@ check("诊断收集全部归属", "target_aliases: dict[str, list[tuple[str, int
 check("诊断输出键列表", "\"related_key_nos\": related_keys" in _src("diagnostics.py"), True)
 check("诊断输出归属明细", "\"related_bindings\": [" in _src("diagnostics.py"), True)
 
-# 20) V1.0.4 新增能力接线与文档版本一致性
+# 20) 新增能力接线与文档版本一致性
 check("event 平台文件存在", (_PKG_DIR / "event.py").exists(), True)
 check("按键事件识别模块存在", (_PKG_DIR / "scene_key_events.py").exists(), True)
 check("event 平台已注册", '"event"' in _src("__init__.py"), True)
@@ -2325,15 +2428,82 @@ check("本地按键按钮实体已实现", "OrviboLocalKeyButton" in _src("butto
 check("场景绑定拓扑已导出诊断", "scene_key_bindings" in _src("diagnostics.py"), True)
 check("云端下行探活已接入", "_probe_downlink" in _src("ssl_client.py"), True)
 for _doc, _needle in (
-    ("README.md", "1.0.4"),
-    ("CHANGELOG.md", "## 1.0.4"),
-    ("NOTICE.md", "1.0.4"),
+    ("README.md", "1.0.5"),
+    ("CHANGELOG.md", "## 1.0.5"),
+    ("NOTICE.md", "1.0.5"),
 ):
     _doc_path = _BASE.parent / _doc
     if not _doc_path.exists():
         _doc_path = _BASE / _doc
     if _doc_path.exists():
         check(f"文档版本一致({_doc})", _needle in _doc_path.read_text(encoding="utf-8"), True)
+
+# 21) climate 弃用属性 → native_*（2027.11 兼容）
+_climate_src = _src("climate.py")
+check("climate无弃用温度单位", "_attr_temperature_unit =" not in _climate_src, True)
+check("climate用native温度单位", _climate_src.count("_attr_native_temperature_unit = UnitOfTemperature.CELSIUS"), 2)
+check("climate无弃用current属性", "def current_temperature(" not in _climate_src, True)
+check("climate无弃用target属性", "def target_temperature(" not in _climate_src, True)
+check("climate用native当前温度", _climate_src.count("def native_current_temperature("), 2)
+check("climate用native目标温度", _climate_src.count("def native_target_temperature("), 2)
+
+# 22) 日志 ID 脱敏：mask_id 稳定、不可读、带 <id:> 前缀
+_m1 = mask_id("w-1234567890abcdef")
+check("mask_id前缀", _m1.startswith("<id:"), True)
+check("mask_id稳定", mask_id("w-1234567890abcdef"), _m1)
+check("mask_id不泄露原文", "w-1234567890abcdef" in _m1, False)
+check("mask_id不同输入不同", mask_id("other-id") != _m1, True)
+_coord_src = _src("coordinator.py")
+check("coordinator日志用mask_id", "mask_id(scene_no)" in _coord_src and "mask_id(device_id)" in _coord_src, True)
+check("coordinator无裸场景号日志", "场景 %s 等待批次冷却 %.2fs\", scene_no" not in _coord_src, True)
+
+# 23) 凭据字段名可读：避免 "<id:..>": "<redacted>" 双盲条目
+_red = redact_packet({"session-key": "topsecret", "access-token": "abc"}, b"salt",
+                     strict=False, max_items=None)
+check("凭据字段名可读(session)", "sessionkey" in _red, True)
+check("凭据字段名可读(token)", "accesstoken" in _red, True)
+check("凭据值仍打码", _red.get("sessionkey"), "<redacted>")
+check("凭据字段名未指纹化", any(k.startswith("<id:") for k in _red), False)
+check("普通设备号仍指纹化", redact_packet({"deviceId": "w-abc"}, b"salt",
+      strict=False, max_items=None)["deviceId"].startswith("<id:"), True)
+
+# 24) 按键动作诊断缓冲：按下→动作→结果→耗时→通道
+check("coordinator有按键动作缓冲", "self._key_action_log: list[dict] = []" in _coord_src, True)
+check("coordinator记录按键动作", "def _record_key_action(" in _coord_src, True)
+check("按键动作含通道字段", 'self.control.last_transport(target)' in _coord_src, True)
+check("按键动作含耗时字段", "elapsed_ms=(time.monotonic() - t0) * 1000" in _coord_src, True)
+check("诊断导出按键动作", '"key_action_log": _key_action_diagnostics' in _src("diagnostics.py"), True)
+_diag_src2 = _src("diagnostics.py")
+check("按键动作场景号指纹化", "fingerprint(entry[\"scene_no\"], salt)" in _diag_src2, True)
+check("按键动作目标号指纹化", "fingerprint(entry[\"target_id\"], salt)" in _diag_src2, True)
+# 复算导出：ID 指纹化且保留结果/耗时/通道
+_dc2 = types.SimpleNamespace(
+    _key_action_log=[
+        {"ts": 8.0, "kind": "toggle", "key_no": 1, "target_id": "lamp-A",
+         "ok": True, "elapsed_ms": 12.3, "channel": "lan", "detail": "evidence=action_name"},
+        {"ts": 9.0, "kind": "scene", "scene_no": "scene-zzz", "ok": False,
+         "elapsed_ms": 3000.0, "channel": None, "detail": "no_members"},
+    ],
+)
+_kal = _diag._key_action_diagnostics(_dc2, b"salt", 10.0)
+check("按键动作导出条数", len(_kal), 2)
+check("按键动作目标指纹化", _kal[0]["target_id"].startswith("<id:"), True)
+check("按键动作场景指纹化", _kal[1]["scene_no"].startswith("<id:"), True)
+check("按键动作保留结果", [_kal[0]["ok"], _kal[1]["ok"]], [True, False])
+check("按键动作保留耗时", _kal[0]["elapsed_ms"], 12.3)
+check("按键动作保留通道", _kal[0]["channel"], "lan")
+check("按键动作保留ago", _kal[0]["ago_s"], 2.0)
+
+# 14) 浴霸照明 501/428 控制路由：必须走 set property（send_control_switch），
+# 而非老 value1/order=on 协议（send_control_light），否则设备无响应。
+_bath_light_route_on = power_route(DeviceCategory.BATH_HEATER_LIGHT, True, {})
+_bath_light_route_off = power_route(DeviceCategory.BATH_HEATER_LIGHT, False, {})
+check("浴霸照明开路由方法", _bath_light_route_on.method, "send_control_switch")
+check("浴霸照明开路由scope", _bath_light_route_on.scope, "ssl")
+check("浴霸照明开路由参数", list(_bath_light_route_on.args), [True])
+check("浴霸照明关路由方法", _bath_light_route_off.method, "send_control_switch")
+check("浴霸照明关路由参数", list(_bath_light_route_off.args), [False])
+check("mono_light仍走同一路径", power_route(DeviceCategory.MONO_LIGHT, True, {}).method, "send_control_switch")
 
 print()
 if failures:

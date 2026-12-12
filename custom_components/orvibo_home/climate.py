@@ -78,7 +78,7 @@ async def async_setup_entry(
 class OrviboFanCoilAC(CoordinatorEntity, ClimateEntity):
     """风机盘管空调面板（deviceType=36）。"""
     _attr_has_entity_name = True
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_min_temp = 16.0
     _attr_max_temp = 32.0
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.COOL, HVACMode.HEAT, HVACMode.DRY, HVACMode.FAN_ONLY]
@@ -109,12 +109,12 @@ class OrviboFanCoilAC(CoordinatorEntity, ClimateEntity):
         return extract_attributes({"properties": state.get("properties") or {}})
 
     @property
-    def current_temperature(self) -> Optional[float]:
+    def native_current_temperature(self) -> Optional[float]:
         state = self.coordinator.get_device_state(self._device_id)
         return state.get("current_temperature") if state else None
 
     @property
-    def target_temperature(self) -> Optional[float]:
+    def native_target_temperature(self) -> Optional[float]:
         state = self.coordinator.get_device_state(self._device_id)
         return state.get("target_temperature") if state else None
 
@@ -185,7 +185,7 @@ class OrviboFloorHeating(CoordinatorEntity, ClimateEntity):
     """Property-based and legacy packed-value floor-heating panels."""
 
     _attr_has_entity_name = True
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT]
     _attr_supported_features = (
         ClimateEntityFeature.TURN_ON
@@ -212,7 +212,7 @@ class OrviboFloorHeating(CoordinatorEntity, ClimateEntity):
         return extract_attributes({"properties": state.get("properties") or {}})
 
     @property
-    def current_temperature(self) -> Optional[float]:
+    def native_current_temperature(self) -> Optional[float]:
         return (self.coordinator.get_device_state(self._device_id) or {}).get("current_temperature")
 
     @property
@@ -220,7 +220,7 @@ class OrviboFloorHeating(CoordinatorEntity, ClimateEntity):
         return (self.coordinator.get_device_state(self._device_id) or {}).get("current_humidity")
 
     @property
-    def target_temperature(self) -> Optional[float]:
+    def native_target_temperature(self) -> Optional[float]:
         return (self.coordinator.get_device_state(self._device_id) or {}).get("target_temperature")
 
     @property
